@@ -355,11 +355,32 @@ class MarkDecorator:
         return self.with_args(*args, **kwargs)
 
 
-def get_unpacked_marks(obj: object) -> Iterable[Mark]:
-    """Obtain the unpacked marks that are stored on an object."""
-    mark_list = getattr(obj, "pytestmark", [])
-    if not isinstance(mark_list, list):
-        mark_list = [mark_list]
+def get_unpacked_marks(
+    obj: object, *, consider_mro: bool = True
+) -> Iterable[Mark]:
+    """Obtain the unpacked marks that are stored on an object.
+
+    If obj is a class and consider_mro is true, also collect marks from all
+    of its super classes following the MRO, to avoid losing marks placed on
+    base classes when using multiple inheritance.
+    """
+    if isinstance(obj, type):
+        if consider_mro:
+            mark_lists = []
+            for cls in obj.__mro__:
+                mark_list = cls.__dict__.get("pytestmark", [])
+                if not isinstance(mark_list, list):
+                    mark_list = [mark_list]
+                mark_lists.append(mark_list)
+            mark_list = [m for marks in mark_lists for m in marks]
+        else:
+            mark_list = obj.__dict__.get("pytestmark", [])
+            if not isinstance(mark_list, list):
+                mark_list = [mark_list]
+    else:
+        mark_list = getattr(obj, "pytestmark", [])
+        if not isinstance(mark_list, list):
+            mark_list = [mark_list]
     return normalize_mark_list(mark_list)
 
 
@@ -388,7 +409,7 @@ def store_mark(obj, mark: Mark) -> None:
     assert isinstance(mark, Mark), mark
     # Always reassign name to avoid updating pytestmark in a reference that
     # was only borrowed.
-    obj.pytestmark = [*get_unpacked_marks(obj), mark]
+    obj.pytestmark = [*get_unpacked_marks(obj, consider_mro=False), mark]
 
 
 # Typing for builtin pytest marks. This is cheating; it gives builtin marks
