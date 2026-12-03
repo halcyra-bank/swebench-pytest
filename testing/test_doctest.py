@@ -1,28 +1,23 @@
-# mypy: allow-untyped-defs
-from __future__ import annotations
-
-from collections.abc import Callable
 import inspect
-from pathlib import Path
-import sys
 import textwrap
+from typing import Callable
+from typing import Optional
 
+import pytest
+from _pytest.compat import MODULE_NOT_FOUND_ERROR
 from _pytest.doctest import _get_checker
-from _pytest.doctest import _is_main_py
 from _pytest.doctest import _is_mocked
 from _pytest.doctest import _is_setup_py
 from _pytest.doctest import _patch_unwrap_mock_aware
 from _pytest.doctest import DoctestItem
 from _pytest.doctest import DoctestModule
 from _pytest.doctest import DoctestTextfile
-from _pytest.pytester import Pytester
-import pytest
 
 
 class TestDoctests:
-    def test_collect_testtextfile(self, pytester: Pytester):
-        w = pytester.maketxtfile(whatever="")
-        checkfile = pytester.maketxtfile(
+    def test_collect_testtextfile(self, testdir):
+        w = testdir.maketxtfile(whatever="")
+        checkfile = testdir.maketxtfile(
             test_something="""
             alskdjalsdk
             >>> i = 5
@@ -31,59 +26,53 @@ class TestDoctests:
         """
         )
 
-        for x in (pytester.path, checkfile):
+        for x in (testdir.tmpdir, checkfile):
             # print "checking that %s returns custom items" % (x,)
-            items, _reprec = pytester.inline_genitems(x)
+            items, reprec = testdir.inline_genitems(x)
             assert len(items) == 1
             assert isinstance(items[0], DoctestItem)
             assert isinstance(items[0].parent, DoctestTextfile)
         # Empty file has no items.
-        items, _reprec = pytester.inline_genitems(w)
+        items, reprec = testdir.inline_genitems(w)
         assert len(items) == 0
 
-    def test_collect_module_empty(self, pytester: Pytester):
-        path = pytester.makepyfile(whatever="#")
-        for p in (path, pytester.path):
-            items, _reprec = pytester.inline_genitems(p, "--doctest-modules")
+    def test_collect_module_empty(self, testdir):
+        path = testdir.makepyfile(whatever="#")
+        for p in (path, testdir.tmpdir):
+            items, reprec = testdir.inline_genitems(p, "--doctest-modules")
             assert len(items) == 0
 
-    def test_collect_module_single_modulelevel_doctest(self, pytester: Pytester):
-        path = pytester.makepyfile(whatever='""">>> pass"""')
-        for p in (path, pytester.path):
-            items, _reprec = pytester.inline_genitems(p, "--doctest-modules")
+    def test_collect_module_single_modulelevel_doctest(self, testdir):
+        path = testdir.makepyfile(whatever='""">>> pass"""')
+        for p in (path, testdir.tmpdir):
+            items, reprec = testdir.inline_genitems(p, "--doctest-modules")
             assert len(items) == 1
             assert isinstance(items[0], DoctestItem)
             assert isinstance(items[0].parent, DoctestModule)
 
-    def test_collect_module_two_doctest_one_modulelevel(self, pytester: Pytester):
-        path = pytester.makepyfile(
+    def test_collect_module_two_doctest_one_modulelevel(self, testdir):
+        path = testdir.makepyfile(
             whatever="""
             '>>> x = None'
             def my_func():
                 ">>> magic = 42 "
         """
         )
-        for p in (path, pytester.path):
-            items, _reprec = pytester.inline_genitems(p, "--doctest-modules")
+        for p in (path, testdir.tmpdir):
+            items, reprec = testdir.inline_genitems(p, "--doctest-modules")
             assert len(items) == 2
             assert isinstance(items[0], DoctestItem)
             assert isinstance(items[1], DoctestItem)
             assert isinstance(items[0].parent, DoctestModule)
             assert items[0].parent is items[1].parent
 
-    @pytest.mark.parametrize("filename", ["__init__", "whatever"])
-    def test_collect_module_two_doctest_no_modulelevel(
-        self,
-        pytester: Pytester,
-        filename: str,
-    ) -> None:
-        path = pytester.makepyfile(
-            **{
-                filename: """
+    def test_collect_module_two_doctest_no_modulelevel(self, testdir):
+        path = testdir.makepyfile(
+            whatever="""
             '# Empty'
             def my_func():
                 ">>> magic = 42 "
-            def useless():
+            def unuseful():
                 '''
                 # This is a function
                 # >>> # it doesn't have any doctest
@@ -93,126 +82,104 @@ class TestDoctests:
                 # This is another function
                 >>> import os # this one does have a doctest
                 '''
-            """,
-            },
+        """
         )
-        for p in (path, pytester.path):
-            items, _reprec = pytester.inline_genitems(p, "--doctest-modules")
+        for p in (path, testdir.tmpdir):
+            items, reprec = testdir.inline_genitems(p, "--doctest-modules")
             assert len(items) == 2
             assert isinstance(items[0], DoctestItem)
             assert isinstance(items[1], DoctestItem)
             assert isinstance(items[0].parent, DoctestModule)
             assert items[0].parent is items[1].parent
 
-    def test_simple_doctestfile(self, pytester: Pytester):
-        p = pytester.maketxtfile(
+    def test_simple_doctestfile(self, testdir):
+        p = testdir.maketxtfile(
             test_doc="""
             >>> x = 1
             >>> x == 1
             False
         """
         )
-        reprec = pytester.inline_run(p)
+        reprec = testdir.inline_run(p)
         reprec.assertoutcome(failed=1)
 
-    def test_importmode(self, pytester: Pytester):
-        pytester.makepyfile(
-            **{
-                "src/namespacepkg/innerpkg/__init__.py": "",
-                "src/namespacepkg/innerpkg/a.py": """
-                  def some_func():
-                    return 42
-                """,
-                "src/namespacepkg/innerpkg/b.py": """
-                  from namespacepkg.innerpkg.a import some_func
-                  def my_func():
-                    '''
-                    >>> my_func()
-                    42
-                    '''
-                    return some_func()
-                """,
-            }
-        )
-        # For 'namespacepkg' to be considered a namespace package, its containing directory
-        # needs to be reachable from sys.path:
-        # https://packaging.python.org/en/latest/guides/packaging-namespace-packages
-        pytester.syspathinsert(pytester.path / "src")
-        reprec = pytester.inline_run("--doctest-modules", "--import-mode=importlib")
-        reprec.assertoutcome(passed=1)
-
-    def test_new_pattern(self, pytester: Pytester):
-        p = pytester.maketxtfile(
+    def test_new_pattern(self, testdir):
+        p = testdir.maketxtfile(
             xdoc="""
             >>> x = 1
             >>> x == 1
             False
         """
         )
-        reprec = pytester.inline_run(p, "--doctest-glob=x*.txt")
+        reprec = testdir.inline_run(p, "--doctest-glob=x*.txt")
         reprec.assertoutcome(failed=1)
 
-    def test_multiple_patterns(self, pytester: Pytester):
-        """Test support for multiple --doctest-glob arguments (#1255)."""
-        pytester.maketxtfile(
+    def test_multiple_patterns(self, testdir):
+        """Test support for multiple --doctest-glob arguments (#1255).
+        """
+        testdir.maketxtfile(
             xdoc="""
             >>> 1
             1
         """
         )
-        pytester.makefile(
+        testdir.makefile(
             ".foo",
             test="""
             >>> 1
             1
         """,
         )
-        pytester.maketxtfile(
+        testdir.maketxtfile(
             test_normal="""
             >>> 1
             1
         """
         )
         expected = {"xdoc.txt", "test.foo", "test_normal.txt"}
-        assert {x.name for x in pytester.path.iterdir()} == expected
+        assert {x.basename for x in testdir.tmpdir.listdir()} == expected
         args = ["--doctest-glob=xdoc*.txt", "--doctest-glob=*.foo"]
-        result = pytester.runpytest(*args)
+        result = testdir.runpytest(*args)
         result.stdout.fnmatch_lines(["*test.foo *", "*xdoc.txt *", "*2 passed*"])
-        result = pytester.runpytest()
+        result = testdir.runpytest()
         result.stdout.fnmatch_lines(["*test_normal.txt *", "*1 passed*"])
 
     @pytest.mark.parametrize(
         "   test_string,    encoding",
         [("foo", "ascii"), ("öäü", "latin1"), ("öäü", "utf-8")],
     )
-    def test_encoding(self, pytester, test_string, encoding):
-        """Test support for doctest_encoding ini option."""
-        pytester.makeini(
-            f"""
+    def test_encoding(self, testdir, test_string, encoding):
+        """Test support for doctest_encoding ini option.
+        """
+        testdir.makeini(
+            """
             [pytest]
-            doctest_encoding={encoding}
-        """
+            doctest_encoding={}
+        """.format(
+                encoding
+            )
         )
-        doctest = f"""
-            >>> "{test_string}"
-            {test_string!r}
-        """
-        fn = pytester.path / "test_encoding.txt"
-        fn.write_text(doctest, encoding=encoding)
+        doctest = """
+            >>> "{}"
+            {}
+        """.format(
+            test_string, repr(test_string)
+        )
+        testdir._makefile(".txt", [doctest], {}, encoding=encoding)
 
-        result = pytester.runpytest()
+        result = testdir.runpytest()
 
         result.stdout.fnmatch_lines(["*1 passed*"])
 
-    def test_doctest_unexpected_exception(self, pytester: Pytester):
-        pytester.maketxtfile(
+    def test_doctest_unexpected_exception(self, testdir):
+        testdir.maketxtfile(
             """
             >>> i = 0
             >>> 0 / i
             2
         """
         )
-        result = pytester.runpytest("--doctest-modules")
+        result = testdir.runpytest("--doctest-modules")
         result.stdout.fnmatch_lines(
             [
                 "test_doctest_unexpected_exception.txt F *",
@@ -223,12 +190,8 @@ class TestDoctests:
                 "002 >>> 0 / i",
                 "UNEXPECTED EXCEPTION: ZeroDivisionError*",
                 "Traceback (most recent call last):",
-                *(
-                    ('  File "*/doctest.py", line *, in __run', "    *")
-                    if sys.version_info <= (3, 14)
-                    else ()
-                ),
-                *((" *^^^^*", " *", " *") if sys.version_info[:2] == (3, 13) else ()),
+                '  File "*/doctest.py", line *, in __run',
+                "    *",
                 '  File "<doctest test_doctest_unexpected_exception.txt[1]>", line 1, in <module>',
                 "ZeroDivisionError: division by zero",
                 "*/test_doctest_unexpected_exception.txt:2: UnexpectedException",
@@ -236,8 +199,8 @@ class TestDoctests:
             consecutive=True,
         )
 
-    def test_doctest_outcomes(self, pytester: Pytester):
-        pytester.maketxtfile(
+    def test_doctest_outcomes(self, testdir):
+        testdir.maketxtfile(
             test_skip="""
             >>> 1
             1
@@ -259,7 +222,7 @@ class TestDoctests:
             bar
             """,
         )
-        result = pytester.runpytest("--doctest-modules")
+        result = testdir.runpytest("--doctest-modules")
         result.stdout.fnmatch_lines(
             [
                 "collected 3 items",
@@ -272,40 +235,11 @@ class TestDoctests:
             ]
         )
 
-    @pytest.mark.parametrize("outcome", ["skip", "xfail"])
-    @pytest.mark.parametrize("continue_on_failure", [False, True])
-    def test_optionflags_restored_after_outcome(
-        self, pytester: Pytester, outcome: str, continue_on_failure: bool
-    ) -> None:
-        pytester.makepyfile(
-            f"""
-            import pytest
-
-            def first():
-                '''
-                >>> pytest.{outcome}("reason")  # doctest: -ELLIPSIS
-                '''
-
-            def second():
-                '''
-                >>> print("foobar")
-                foo...
-                '''
-            """
-        )
-        args = ["--doctest-modules"]
-        if continue_on_failure:
-            args.append("--doctest-continue-on-failure")
-        result = pytester.runpytest(*args)
-        result.assert_outcomes(
-            passed=1, skipped=int(outcome == "skip"), xfailed=int(outcome == "xfail")
-        )
-
-    def test_docstring_partial_context_around_error(self, pytester: Pytester):
+    def test_docstring_partial_context_around_error(self, testdir):
         """Test that we show some context before the actual line of a failing
         doctest.
         """
-        pytester.makepyfile(
+        testdir.makepyfile(
             '''
             def foo():
                 """
@@ -327,7 +261,7 @@ class TestDoctests:
                 """
         '''
         )
-        result = pytester.runpytest("--doctest-modules")
+        result = testdir.runpytest("--doctest-modules")
         result.stdout.fnmatch_lines(
             [
                 "*docstring_partial_context_around_error*",
@@ -345,11 +279,11 @@ class TestDoctests:
         result.stdout.no_fnmatch_line("*text-line-2*")
         result.stdout.no_fnmatch_line("*text-line-after*")
 
-    def test_docstring_full_context_around_error(self, pytester: Pytester):
+    def test_docstring_full_context_around_error(self, testdir):
         """Test that we show the whole context before the actual line of a failing
         doctest, provided that the context is up to 10 lines long.
         """
-        pytester.makepyfile(
+        testdir.makepyfile(
             '''
             def foo():
                 """
@@ -361,7 +295,7 @@ class TestDoctests:
                 """
         '''
         )
-        result = pytester.runpytest("--doctest-modules")
+        result = testdir.runpytest("--doctest-modules")
         result.stdout.fnmatch_lines(
             [
                 "*docstring_full_context_around_error*",
@@ -375,8 +309,8 @@ class TestDoctests:
             ]
         )
 
-    def test_doctest_linedata_missing(self, pytester: Pytester):
-        pytester.path.joinpath("hello.py").write_text(
+    def test_doctest_linedata_missing(self, testdir):
+        testdir.tmpdir.join("hello.py").write(
             textwrap.dedent(
                 """\
                 class Fun(object):
@@ -387,16 +321,15 @@ class TestDoctests:
                         >>> 1/0
                         '''
                 """
-            ),
-            encoding="utf-8",
+            )
         )
-        result = pytester.runpytest("--doctest-modules")
+        result = testdir.runpytest("--doctest-modules")
         result.stdout.fnmatch_lines(
             ["*hello*", "006*>>> 1/0*", "*UNEXPECTED*ZeroDivision*", "*1 failed*"]
         )
 
-    def test_doctest_linedata_on_property(self, pytester: Pytester):
-        pytester.makepyfile(
+    def test_doctest_linedata_on_property(self, testdir):
+        testdir.makepyfile(
             """
             class Sample(object):
                 @property
@@ -408,13 +341,13 @@ class TestDoctests:
                     return 'something'
             """
         )
-        result = pytester.runpytest("--doctest-modules")
+        result = testdir.runpytest("--doctest-modules")
         result.stdout.fnmatch_lines(
             [
                 "*= FAILURES =*",
                 "*_ [[]doctest[]] test_doctest_linedata_on_property.Sample.some_property _*",
                 "004 ",
-                "005 *>>> Sample().some_property",
+                "005         >>> Sample().some_property",
                 "Expected:",
                 "    'another thing'",
                 "Got:",
@@ -425,8 +358,8 @@ class TestDoctests:
             ]
         )
 
-    def test_doctest_no_linedata_on_overridden_property(self, pytester: Pytester):
-        pytester.makepyfile(
+    def test_doctest_no_linedata_on_overriden_property(self, testdir):
+        testdir.makepyfile(
             """
             class Sample(object):
                 @property
@@ -439,11 +372,11 @@ class TestDoctests:
                 some_property = property(some_property.__get__, None, None, some_property.__doc__)
             """
         )
-        result = pytester.runpytest("--doctest-modules")
+        result = testdir.runpytest("--doctest-modules")
         result.stdout.fnmatch_lines(
             [
                 "*= FAILURES =*",
-                "*_ [[]doctest[]] test_doctest_no_linedata_on_overridden_property.Sample.some_property _*",
+                "*_ [[]doctest[]] test_doctest_no_linedata_on_overriden_property.Sample.some_property _*",
                 "EXAMPLE LOCATION UNKNOWN, not showing all tests of that example",
                 "[?][?][?] >>> Sample().some_property",
                 "Expected:",
@@ -451,55 +384,54 @@ class TestDoctests:
                 "Got:",
                 "    'something'",
                 "",
-                "*/test_doctest_no_linedata_on_overridden_property.py:None: DocTestFailure",
+                "*/test_doctest_no_linedata_on_overriden_property.py:None: DocTestFailure",
                 "*= 1 failed in *",
             ]
         )
 
-    def test_doctest_unex_importerror_only_txt(self, pytester: Pytester):
-        pytester.maketxtfile(
+    def test_doctest_unex_importerror_only_txt(self, testdir):
+        testdir.maketxtfile(
             """
             >>> import asdalsdkjaslkdjasd
             >>>
         """
         )
-        result = pytester.runpytest()
+        result = testdir.runpytest()
         # doctest is never executed because of error during hello.py collection
         result.stdout.fnmatch_lines(
             [
                 "*>>> import asdals*",
-                "*UNEXPECTED*ModuleNotFoundError*",
-                "ModuleNotFoundError: No module named *asdal*",
+                "*UNEXPECTED*{e}*".format(e=MODULE_NOT_FOUND_ERROR),
+                "{e}: No module named *asdal*".format(e=MODULE_NOT_FOUND_ERROR),
             ]
         )
 
-    def test_doctest_unex_importerror_with_module(self, pytester: Pytester):
-        pytester.path.joinpath("hello.py").write_text(
+    def test_doctest_unex_importerror_with_module(self, testdir):
+        testdir.tmpdir.join("hello.py").write(
             textwrap.dedent(
                 """\
                 import asdalsdkjaslkdjasd
                 """
-            ),
-            encoding="utf-8",
+            )
         )
-        pytester.maketxtfile(
+        testdir.maketxtfile(
             """
             >>> import hello
             >>>
         """
         )
-        result = pytester.runpytest("--doctest-modules")
+        result = testdir.runpytest("--doctest-modules")
         # doctest is never executed because of error during hello.py collection
         result.stdout.fnmatch_lines(
             [
                 "*ERROR collecting hello.py*",
-                "*ModuleNotFoundError: No module named *asdals*",
+                "*{e}: No module named *asdals*".format(e=MODULE_NOT_FOUND_ERROR),
                 "*Interrupted: 1 error during collection*",
             ]
         )
 
-    def test_doctestmodule(self, pytester: Pytester):
-        p = pytester.makepyfile(
+    def test_doctestmodule(self, testdir):
+        p = testdir.makepyfile(
             """
             '''
                 >>> x = 1
@@ -509,30 +441,12 @@ class TestDoctests:
             '''
         """
         )
-        reprec = pytester.inline_run(p, "--doctest-modules")
+        reprec = testdir.inline_run(p, "--doctest-modules")
         reprec.assertoutcome(failed=1)
 
-    def test_doctest_cached_property(self, pytester: Pytester):
-        p = pytester.makepyfile(
-            """
-            import functools
-
-            class Foo:
-                @functools.cached_property
-                def foo(self):
-                    '''
-                    >>> assert False, "Tacos!"
-                    '''
-                    ...
-        """
-        )
-        result = pytester.runpytest(p, "--doctest-modules")
-        result.assert_outcomes(failed=1)
-        assert "Tacos!" in result.stdout.str()
-
-    def test_doctestmodule_external_and_issue116(self, pytester: Pytester):
-        p = pytester.mkpydir("hello")
-        p.joinpath("__init__.py").write_text(
+    def test_doctestmodule_external_and_issue116(self, testdir):
+        p = testdir.mkpydir("hello")
+        p.join("__init__.py").write(
             textwrap.dedent(
                 """\
                 def somefunc():
@@ -542,10 +456,9 @@ class TestDoctests:
                         2
                     '''
                 """
-            ),
-            encoding="utf-8",
+            )
         )
-        result = pytester.runpytest(p, "--doctest-modules")
+        result = testdir.runpytest(p, "--doctest-modules")
         result.stdout.fnmatch_lines(
             [
                 "003 *>>> i = 0",
@@ -558,15 +471,15 @@ class TestDoctests:
             ]
         )
 
-    def test_txtfile_failing(self, pytester: Pytester):
-        p = pytester.maketxtfile(
+    def test_txtfile_failing(self, testdir):
+        p = testdir.maketxtfile(
             """
             >>> i = 0
             >>> i + 1
             2
         """
         )
-        result = pytester.runpytest(p, "-s")
+        result = testdir.runpytest(p, "-s")
         result.stdout.fnmatch_lines(
             [
                 "001 >>> i = 0",
@@ -579,25 +492,25 @@ class TestDoctests:
             ]
         )
 
-    def test_txtfile_with_fixtures(self, pytester: Pytester):
-        p = pytester.maketxtfile(
+    def test_txtfile_with_fixtures(self, testdir):
+        p = testdir.maketxtfile(
             """
-            >>> p = getfixture('tmp_path')
-            >>> p.is_dir()
-            True
+            >>> dir = getfixture('tmpdir')
+            >>> type(dir).__name__
+            'LocalPath'
         """
         )
-        reprec = pytester.inline_run(p)
+        reprec = testdir.inline_run(p)
         reprec.assertoutcome(passed=1)
 
-    def test_txtfile_with_usefixtures_in_ini(self, pytester: Pytester):
-        pytester.makeini(
+    def test_txtfile_with_usefixtures_in_ini(self, testdir):
+        testdir.makeini(
             """
             [pytest]
             usefixtures = myfixture
         """
         )
-        pytester.makeconftest(
+        testdir.makeconftest(
             """
             import pytest
             @pytest.fixture
@@ -606,67 +519,36 @@ class TestDoctests:
         """
         )
 
-        p = pytester.maketxtfile(
+        p = testdir.maketxtfile(
             """
             >>> import os
             >>> os.environ["HELLO"]
             'WORLD'
         """
         )
-        reprec = pytester.inline_run(p)
+        reprec = testdir.inline_run(p)
         reprec.assertoutcome(passed=1)
 
-    def test_doctestmodule_with_fixtures(self, pytester: Pytester):
-        p = pytester.makepyfile(
+    def test_doctestmodule_with_fixtures(self, testdir):
+        p = testdir.makepyfile(
             """
             '''
-                >>> p = getfixture('tmp_path')
-                >>> p.is_dir()
-                True
+                >>> dir = getfixture('tmpdir')
+                >>> type(dir).__name__
+                'LocalPath'
             '''
         """
         )
-        reprec = pytester.inline_run(p, "--doctest-modules")
+        reprec = testdir.inline_run(p, "--doctest-modules")
         reprec.assertoutcome(passed=1)
 
-    def test_module_fixture_available_to_normal_test_with_doctestmodules(
-        self, pytester: Pytester
-    ) -> None:
-        """Regression test for #14533.
-
-        Module-level fixtures collected with ``--doctest-modules`` are available
-        both to normal tests and doctests in the same file.
-        """
-        pytester.makepyfile(
-            """
-            import pytest
-
-            @pytest.fixture
-            def fix():
-                return "fix"
-
-            def test(fix):
-                assert fix == "fix"
-
-            def func():
-                '''My function.
-
-                >>> getfixture("fix")
-                'fix'
-                '''
-            """
-        )
-
-        result = pytester.runpytest("--doctest-modules")
-        result.assert_outcomes(passed=2)
-
-    def test_doctestmodule_three_tests(self, pytester: Pytester):
-        p = pytester.makepyfile(
+    def test_doctestmodule_three_tests(self, testdir):
+        p = testdir.makepyfile(
             """
             '''
-            >>> p = getfixture('tmp_path')
-            >>> p.is_dir()
-            True
+            >>> dir = getfixture('tmpdir')
+            >>> type(dir).__name__
+            'LocalPath'
             '''
             def my_func():
                 '''
@@ -674,7 +556,7 @@ class TestDoctests:
                 >>> magic - 42
                 0
                 '''
-            def useless():
+            def unuseful():
                 pass
             def another():
                 '''
@@ -684,11 +566,11 @@ class TestDoctests:
                 '''
         """
         )
-        reprec = pytester.inline_run(p, "--doctest-modules")
+        reprec = testdir.inline_run(p, "--doctest-modules")
         reprec.assertoutcome(passed=3)
 
-    def test_doctestmodule_two_tests_one_fail(self, pytester: Pytester):
-        p = pytester.makepyfile(
+    def test_doctestmodule_two_tests_one_fail(self, testdir):
+        p = testdir.makepyfile(
             """
             class MyClass(object):
                 def bad_meth(self):
@@ -705,70 +587,17 @@ class TestDoctests:
                     '''
         """
         )
-        reprec = pytester.inline_run(p, "--doctest-modules")
+        reprec = testdir.inline_run(p, "--doctest-modules")
         reprec.assertoutcome(failed=1, passed=1)
 
-    @pytest.mark.parametrize("continue_on_failure", [False, True])
-    @pytest.mark.parametrize("first_example", ["0.", "1 / 0"])
-    @pytest.mark.parametrize(
-        "optionflags, directive, second_example, second_output, passed",
-        [
-            pytest.param("ELLIPSIS", "+NUMBER", "1.", "0.", 0, id="enable-number"),
-            pytest.param(
-                "", "+ELLIPSIS", 'print("foobar")', "foo...", 0, id="enable-ellipsis"
-            ),
-            pytest.param(
-                "ELLIPSIS",
-                "-ELLIPSIS",
-                'print("foobar")',
-                "foo...",
-                1,
-                id="disable-ellipsis",
-            ),
-        ],
-    )
-    def test_optionflags_do_not_leak_between_docstrings(
-        self,
-        pytester: Pytester,
-        continue_on_failure: bool,
-        first_example: str,
-        optionflags: str,
-        directive: str,
-        second_example: str,
-        second_output: str,
-        passed: int,
-    ) -> None:
-        """A failing docstring must not change another's comparison options (#9924)."""
-        pytester.makeini(f"[pytest]\ndoctest_optionflags = {optionflags}")
-        pytester.makepyfile(
-            f"""
-            def first():
-                '''
-                >>> {first_example}  # doctest: {directive}
-                2.
-                '''
-
-            def second():
-                '''
-                >>> {second_example}
-                {second_output}
-                '''
-            """
-        )
-        args = ["--doctest-modules"]
-        if continue_on_failure:
-            args.append("--doctest-continue-on-failure")
-        result = pytester.runpytest(*args)
-        result.assert_outcomes(failed=2 - passed, passed=passed)
-
-    def test_ignored_whitespace(self, pytester: Pytester):
-        pytester.makeini(
+    def test_ignored_whitespace(self, testdir):
+        testdir.makeini(
             """
             [pytest]
             doctest_optionflags = ELLIPSIS NORMALIZE_WHITESPACE
         """
         )
-        p = pytester.makepyfile(
+        p = testdir.makepyfile(
             """
             class MyClass(object):
                 '''
@@ -779,17 +608,17 @@ class TestDoctests:
                 pass
         """
         )
-        reprec = pytester.inline_run(p, "--doctest-modules")
+        reprec = testdir.inline_run(p, "--doctest-modules")
         reprec.assertoutcome(passed=1)
 
-    def test_non_ignored_whitespace(self, pytester: Pytester):
-        pytester.makeini(
+    def test_non_ignored_whitespace(self, testdir):
+        testdir.makeini(
             """
             [pytest]
             doctest_optionflags = ELLIPSIS
         """
         )
-        p = pytester.makepyfile(
+        p = testdir.makepyfile(
             """
             class MyClass(object):
                 '''
@@ -800,59 +629,60 @@ class TestDoctests:
                 pass
         """
         )
-        reprec = pytester.inline_run(p, "--doctest-modules")
+        reprec = testdir.inline_run(p, "--doctest-modules")
         reprec.assertoutcome(failed=1, passed=0)
 
-    def test_ignored_whitespace_glob(self, pytester: Pytester):
-        pytester.makeini(
+    def test_ignored_whitespace_glob(self, testdir):
+        testdir.makeini(
             """
             [pytest]
             doctest_optionflags = ELLIPSIS NORMALIZE_WHITESPACE
         """
         )
-        p = pytester.maketxtfile(
+        p = testdir.maketxtfile(
             xdoc="""
             >>> a = "foo    "
             >>> print(a)
             foo
         """
         )
-        reprec = pytester.inline_run(p, "--doctest-glob=x*.txt")
+        reprec = testdir.inline_run(p, "--doctest-glob=x*.txt")
         reprec.assertoutcome(passed=1)
 
-    def test_non_ignored_whitespace_glob(self, pytester: Pytester):
-        pytester.makeini(
+    def test_non_ignored_whitespace_glob(self, testdir):
+        testdir.makeini(
             """
             [pytest]
             doctest_optionflags = ELLIPSIS
         """
         )
-        p = pytester.maketxtfile(
+        p = testdir.maketxtfile(
             xdoc="""
             >>> a = "foo    "
             >>> print(a)
             foo
         """
         )
-        reprec = pytester.inline_run(p, "--doctest-glob=x*.txt")
+        reprec = testdir.inline_run(p, "--doctest-glob=x*.txt")
         reprec.assertoutcome(failed=1, passed=0)
 
-    def test_contains_unicode(self, pytester: Pytester):
-        """Fix internal error with docstrings containing non-ascii characters."""
-        pytester.makepyfile(
+    def test_contains_unicode(self, testdir):
+        """Fix internal error with docstrings containing non-ascii characters.
+        """
+        testdir.makepyfile(
             '''\
             def foo():
                 """
                 >>> name = 'с' # not letter 'c' but instead Cyrillic 's'.
                 'anything'
                 """
-            '''  # noqa: RUF001
+            '''
         )
-        result = pytester.runpytest("--doctest-modules")
+        result = testdir.runpytest("--doctest-modules")
         result.stdout.fnmatch_lines(["Got nothing", "* 1 failed in*"])
 
-    def test_ignore_import_errors_on_doctest(self, pytester: Pytester):
-        p = pytester.makepyfile(
+    def test_ignore_import_errors_on_doctest(self, testdir):
+        p = testdir.makepyfile(
             """
             import asdf
 
@@ -865,14 +695,16 @@ class TestDoctests:
         """
         )
 
-        reprec = pytester.inline_run(
+        reprec = testdir.inline_run(
             p, "--doctest-modules", "--doctest-ignore-import-errors"
         )
         reprec.assertoutcome(skipped=1, failed=1, passed=0)
 
-    def test_junit_report_for_doctest(self, pytester: Pytester):
-        """#713: Fix --junit-xml option when used with --doctest-modules."""
-        p = pytester.makepyfile(
+    def test_junit_report_for_doctest(self, testdir):
+        """
+        #713: Fix --junit-xml option when used with --doctest-modules.
+        """
+        p = testdir.makepyfile(
             """
             def foo():
                 '''
@@ -882,37 +714,38 @@ class TestDoctests:
                 pass
         """
         )
-        reprec = pytester.inline_run(p, "--doctest-modules", "--junit-xml=junit.xml")
+        reprec = testdir.inline_run(p, "--doctest-modules", "--junit-xml=junit.xml")
         reprec.assertoutcome(failed=1)
 
-    def test_unicode_doctest(self, pytester: Pytester):
+    def test_unicode_doctest(self, testdir):
         """
         Test case for issue 2434: DecodeError on Python 2 when doctest contains non-ascii
         characters.
         """
-        p = pytester.maketxtfile(
+        p = testdir.maketxtfile(
             test_unicode_doctest="""
             .. doctest::
 
-                >>> print("Hi\\n\\nByé")
+                >>> print(
+                ...    "Hi\\n\\nByé")
                 Hi
                 ...
                 Byé
-                >>> 1 / 0  # Byé
+                >>> 1/0  # Byé
                 1
         """
         )
-        result = pytester.runpytest(p)
+        result = testdir.runpytest(p)
         result.stdout.fnmatch_lines(
             ["*UNEXPECTED EXCEPTION: ZeroDivisionError*", "*1 failed*"]
         )
 
-    def test_unicode_doctest_module(self, pytester: Pytester):
+    def test_unicode_doctest_module(self, testdir):
         """
         Test case for issue 2434: DecodeError on Python 2 when doctest docstring
         contains non-ascii characters.
         """
-        p = pytester.makepyfile(
+        p = testdir.makepyfile(
             test_unicode_doctest_module="""
             def fix_bad_unicode(text):
                 '''
@@ -922,15 +755,15 @@ class TestDoctests:
                 return "único"
         """
         )
-        result = pytester.runpytest(p, "--doctest-modules")
+        result = testdir.runpytest(p, "--doctest-modules")
         result.stdout.fnmatch_lines(["* 1 passed *"])
 
-    def test_print_unicode_value(self, pytester: Pytester):
+    def test_print_unicode_value(self, testdir):
         """
         Test case for issue 3583: Printing Unicode in doctest under Python 2.7
         doesn't work
         """
-        p = pytester.maketxtfile(
+        p = testdir.maketxtfile(
             test_print_unicode_value=r"""
             Here is a doctest::
 
@@ -938,12 +771,14 @@ class TestDoctests:
                 åéîøü
         """
         )
-        result = pytester.runpytest(p)
+        result = testdir.runpytest(p)
         result.stdout.fnmatch_lines(["* 1 passed *"])
 
-    def test_reportinfo(self, pytester: Pytester):
-        """Make sure that DoctestItem.reportinfo() returns lineno."""
-        p = pytester.makepyfile(
+    def test_reportinfo(self, testdir):
+        """
+        Test case to make sure that DoctestItem.reportinfo() returns lineno.
+        """
+        p = testdir.makepyfile(
             test_reportinfo="""
             def foo(x):
                 '''
@@ -953,100 +788,52 @@ class TestDoctests:
                 return 'c'
         """
         )
-        items, _reprec = pytester.inline_genitems(p, "--doctest-modules")
+        items, reprec = testdir.inline_genitems(p, "--doctest-modules")
         reportinfo = items[0].reportinfo()
         assert reportinfo[1] == 1
 
-    @pytest.mark.skipif(
-        sys.version_info < (3, 12), reason="requires Python 3.12 or later"
-    )
-    def test_fixture_doctest_skip_has_line_number(self, pytester: Pytester):
-        p = pytester.makepyfile(
-            test_fixture_doctest_skip="""
-            import pytest
-
-            @pytest.fixture
-            def unavailable():
-                '''
-                >>> getfixture("unavailable")
-                '''
-                pytest.skip("unavailable")
-            """
-        )
-        items, _reprec = pytester.inline_genitems(p, "--doctest-modules")
-        assert items[0].reportinfo()[1] is not None
-
-        result = pytester.runpytest(p, "--doctest-modules")
-        assert "INTERNALERROR" not in result.stdout.str()
-        result.assert_outcomes(skipped=1)
-
-    def test_valid_setup_py(self, pytester: Pytester):
+    def test_valid_setup_py(self, testdir):
         """
         Test to make sure that pytest ignores valid setup.py files when ran
         with --doctest-modules
         """
-        p = pytester.makepyfile(
+        p = testdir.makepyfile(
             setup="""
-            if __name__ == '__main__':
-                from setuptools import setup, find_packages
-                setup(name='sample',
-                      version='0.0',
-                      description='description',
-                      packages=find_packages()
-                )
+            from setuptools import setup, find_packages
+            setup(name='sample',
+                  version='0.0',
+                  description='description',
+                  packages=find_packages()
+            )
         """
         )
-        result = pytester.runpytest(p, "--doctest-modules")
+        result = testdir.runpytest(p, "--doctest-modules")
         result.stdout.fnmatch_lines(["*collected 0 items*"])
 
-    def test_main_py_does_not_cause_import_errors(self, pytester: Pytester):
-        p = pytester.copy_example("doctest/main_py")
-        result = pytester.runpytest(p, "--doctest-modules")
-        result.stdout.fnmatch_lines(["*collected 2 items*", "*1 failed, 1 passed*"])
-
-    def test_invalid_setup_py(self, pytester: Pytester):
+    def test_invalid_setup_py(self, testdir):
         """
         Test to make sure that pytest reads setup.py files that are not used
         for python packages when ran with --doctest-modules
         """
-        p = pytester.makepyfile(
+        p = testdir.makepyfile(
             setup="""
             def test_foo():
                 return 'bar'
         """
         )
-        result = pytester.runpytest(p, "--doctest-modules")
+        result = testdir.runpytest(p, "--doctest-modules")
         result.stdout.fnmatch_lines(["*collected 1 item*"])
-
-    def test_setup_module(self, pytester: Pytester) -> None:
-        """Regression test for #12011 - setup_module not executed when running
-        with `--doctest-modules`."""
-        pytester.makepyfile(
-            """
-            CONSTANT = 0
-
-            def setup_module():
-                global CONSTANT
-                CONSTANT = 1
-
-            def test():
-                assert CONSTANT == 1
-            """
-        )
-        result = pytester.runpytest("--doctest-modules")
-        assert result.ret == 0
-        result.assert_outcomes(passed=1)
 
 
 class TestLiterals:
     @pytest.mark.parametrize("config_mode", ["ini", "comment"])
-    def test_allow_unicode(self, pytester, config_mode):
+    def test_allow_unicode(self, testdir, config_mode):
         """Test that doctests which output unicode work in all python versions
         tested by pytest when the ALLOW_UNICODE option is used (either in
-        the configuration file or by an inline comment).
+        the ini file or by an inline comment).
         """
         if config_mode == "ini":
-            pytester.makeini(
+            testdir.makeini(
                 """
             [pytest]
             doctest_optionflags = ALLOW_UNICODE
@@ -1056,32 +843,36 @@ class TestLiterals:
         else:
             comment = "#doctest: +ALLOW_UNICODE"
 
-        pytester.maketxtfile(
-            test_doc=f"""
+        testdir.maketxtfile(
+            test_doc="""
             >>> b'12'.decode('ascii') {comment}
             '12'
-        """
+        """.format(
+                comment=comment
+            )
         )
-        pytester.makepyfile(
-            foo=f"""
+        testdir.makepyfile(
+            foo="""
             def foo():
               '''
               >>> b'12'.decode('ascii') {comment}
               '12'
               '''
-        """
+        """.format(
+                comment=comment
+            )
         )
-        reprec = pytester.inline_run("--doctest-modules")
+        reprec = testdir.inline_run("--doctest-modules")
         reprec.assertoutcome(passed=2)
 
     @pytest.mark.parametrize("config_mode", ["ini", "comment"])
-    def test_allow_bytes(self, pytester, config_mode):
+    def test_allow_bytes(self, testdir, config_mode):
         """Test that doctests which output bytes work in all python versions
         tested by pytest when the ALLOW_BYTES option is used (either in
-        the configuration file or by an inline comment)(#1287).
+        the ini file or by an inline comment)(#1287).
         """
         if config_mode == "ini":
-            pytester.makeini(
+            testdir.makeini(
                 """
             [pytest]
             doctest_optionflags = ALLOW_BYTES
@@ -1091,49 +882,53 @@ class TestLiterals:
         else:
             comment = "#doctest: +ALLOW_BYTES"
 
-        pytester.maketxtfile(
-            test_doc=f"""
+        testdir.maketxtfile(
+            test_doc="""
             >>> b'foo'  {comment}
             'foo'
-        """
+        """.format(
+                comment=comment
+            )
         )
-        pytester.makepyfile(
-            foo=f"""
+        testdir.makepyfile(
+            foo="""
             def foo():
               '''
               >>> b'foo'  {comment}
               'foo'
               '''
-        """
+        """.format(
+                comment=comment
+            )
         )
-        reprec = pytester.inline_run("--doctest-modules")
+        reprec = testdir.inline_run("--doctest-modules")
         reprec.assertoutcome(passed=2)
 
-    def test_unicode_string(self, pytester: Pytester):
+    def test_unicode_string(self, testdir):
         """Test that doctests which output unicode fail in Python 2 when
         the ALLOW_UNICODE option is not used. The same test should pass
         in Python 3.
         """
-        pytester.maketxtfile(
+        testdir.maketxtfile(
             test_doc="""
             >>> b'12'.decode('ascii')
             '12'
         """
         )
-        reprec = pytester.inline_run()
+        reprec = testdir.inline_run()
         reprec.assertoutcome(passed=1)
 
-    def test_bytes_literal(self, pytester: Pytester):
+    def test_bytes_literal(self, testdir):
         """Test that doctests which output bytes fail in Python 3 when
         the ALLOW_BYTES option is not used. (#1287).
         """
-        pytester.maketxtfile(
+        testdir.maketxtfile(
             test_doc="""
             >>> b'foo'
             'foo'
         """
         )
-        reprec = pytester.inline_run()
+        reprec = testdir.inline_run()
         reprec.assertoutcome(failed=1)
 
     def test_number_re(self) -> None:
@@ -1167,10 +962,10 @@ class TestLiterals:
             assert _number_re.match(s) is None
 
     @pytest.mark.parametrize("config_mode", ["ini", "comment"])
-    def test_number_precision(self, pytester, config_mode):
+    def test_number_precision(self, testdir, config_mode):
         """Test the NUMBER option."""
         if config_mode == "ini":
-            pytester.makeini(
+            testdir.makeini(
                 """
                 [pytest]
                 doctest_optionflags = NUMBER
@@ -1180,8 +975,8 @@ class TestLiterals:
         else:
             comment = "#doctest: +NUMBER"
 
-        pytester.maketxtfile(
-            test_doc=f"""
+        testdir.maketxtfile(
+            test_doc="""
 
             Scalars:
 
@@ -1233,9 +1028,11 @@ class TestLiterals:
             >>> 'abc' {comment}
             'abc'
             >>> None {comment}
-            """
+            """.format(
+                comment=comment
+            )
         )
-        reprec = pytester.inline_run()
+        reprec = testdir.inline_run()
         reprec.assertoutcome(passed=1)
 
     @pytest.mark.parametrize(
@@ -1256,21 +1053,23 @@ class TestLiterals:
             ("1e3", "999"),
             # The current implementation doesn't understand that numbers inside
             # strings shouldn't be treated as numbers:
-            pytest.param("'3.1416'", "'3.14'", marks=pytest.mark.xfail),
+            pytest.param("'3.1416'", "'3.14'", marks=pytest.mark.xfail),  # type: ignore
         ],
     )
-    def test_number_non_matches(self, pytester, expression, output):
-        pytester.maketxtfile(
-            test_doc=f"""
+    def test_number_non_matches(self, testdir, expression, output):
+        testdir.maketxtfile(
+            test_doc="""
             >>> {expression} #doctest: +NUMBER
             {output}
-            """
+            """.format(
+                expression=expression, output=output
+            )
         )
-        reprec = pytester.inline_run()
+        reprec = testdir.inline_run()
         reprec.assertoutcome(passed=0, failed=1)
 
-    def test_number_and_allow_unicode(self, pytester: Pytester):
-        pytester.maketxtfile(
+    def test_number_and_allow_unicode(self, testdir):
+        testdir.maketxtfile(
             test_doc="""
             >>> from collections import namedtuple
             >>> T = namedtuple('T', 'a b c')
@@ -1278,7 +1077,7 @@ class TestLiterals:
             T(a=0.233, b=u'str', c='bytes')
             """
         )
-        reprec = pytester.inline_run()
+        reprec = testdir.inline_run()
         reprec.assertoutcome(passed=1)
 
 
@@ -1289,18 +1088,18 @@ class TestDoctestSkips:
     """
 
     @pytest.fixture(params=["text", "module"])
-    def makedoctest(self, pytester, request):
+    def makedoctest(self, testdir, request):
         def makeit(doctest):
             mode = request.param
             if mode == "text":
-                pytester.maketxtfile(doctest)
+                testdir.maketxtfile(doctest)
             else:
                 assert mode == "module"
-                pytester.makepyfile(f'"""\n{doctest}"""')
+                testdir.makepyfile('"""\n%s"""' % doctest)
 
         return makeit
 
-    def test_one_skipped(self, pytester, makedoctest):
+    def test_one_skipped(self, testdir, makedoctest):
         makedoctest(
             """
             >>> 1 + 1  # doctest: +SKIP
@@ -1309,10 +1108,10 @@ class TestDoctestSkips:
             4
         """
         )
-        reprec = pytester.inline_run("--doctest-modules")
+        reprec = testdir.inline_run("--doctest-modules")
         reprec.assertoutcome(passed=1)
 
-    def test_one_skipped_failed(self, pytester, makedoctest):
+    def test_one_skipped_failed(self, testdir, makedoctest):
         makedoctest(
             """
             >>> 1 + 1  # doctest: +SKIP
@@ -1321,10 +1120,10 @@ class TestDoctestSkips:
             200
         """
         )
-        reprec = pytester.inline_run("--doctest-modules")
+        reprec = testdir.inline_run("--doctest-modules")
         reprec.assertoutcome(failed=1)
 
-    def test_all_skipped(self, pytester, makedoctest):
+    def test_all_skipped(self, testdir, makedoctest):
         makedoctest(
             """
             >>> 1 + 1  # doctest: +SKIP
@@ -1333,16 +1132,16 @@ class TestDoctestSkips:
             200
         """
         )
-        reprec = pytester.inline_run("--doctest-modules")
+        reprec = testdir.inline_run("--doctest-modules")
         reprec.assertoutcome(skipped=1)
 
-    def test_vacuous_all_skipped(self, pytester, makedoctest):
+    def test_vacuous_all_skipped(self, testdir, makedoctest):
         makedoctest("")
-        reprec = pytester.inline_run("--doctest-modules")
+        reprec = testdir.inline_run("--doctest-modules")
         reprec.assertoutcome(passed=0, skipped=0)
 
-    def test_continue_on_failure(self, pytester: Pytester):
-        pytester.maketxtfile(
+    def test_continue_on_failure(self, testdir):
+        testdir.maketxtfile(
             test_something="""
             >>> i = 5
             >>> def foo():
@@ -1354,9 +1153,7 @@ class TestDoctestSkips:
             >>> i + 1
         """
         )
-        result = pytester.runpytest(
-            "--doctest-modules", "--doctest-continue-on-failure"
-        )
+        result = testdir.runpytest("--doctest-modules", "--doctest-continue-on-failure")
         result.assert_outcomes(passed=0, failed=1)
         # The lines that contains the failure are 4, 5, and 8.  The first one
         # is a stack trace and the other two are mismatches.
@@ -1364,50 +1161,17 @@ class TestDoctestSkips:
             ["*4: UnexpectedException*", "*5: DocTestFailure*", "*8: DocTestFailure*"]
         )
 
-    def test_skipping_wrapped_test(self, pytester):
-        """
-        Issue 8796: INTERNALERROR raised when skipping a decorated DocTest
-        through pytest_collection_modifyitems.
-        """
-        pytester.makeconftest(
-            """
-            import pytest
-            from _pytest.doctest import DoctestItem
-
-            def pytest_collection_modifyitems(config, items):
-                skip_marker = pytest.mark.skip()
-
-                for item in items:
-                    if isinstance(item, DoctestItem):
-                        item.add_marker(skip_marker)
-            """
-        )
-
-        pytester.makepyfile(
-            """
-            from contextlib import contextmanager
-
-            @contextmanager
-            def my_config_context():
-                '''
-                >>> import os
-                '''
-            """
-        )
-
-        result = pytester.runpytest("--doctest-modules")
-        assert "INTERNALERROR" not in result.stdout.str()
-        result.assert_outcomes(skipped=1)
-
 
 class TestDoctestAutoUseFixtures:
+
     SCOPES = ["module", "session", "class", "function"]
 
-    def test_doctest_module_session_fixture(self, pytester: Pytester):
-        """Test that session fixtures are initialized for doctest modules (#768)."""
+    def test_doctest_module_session_fixture(self, testdir):
+        """Test that session fixtures are initialized for doctest modules (#768)
+        """
         # session fixture which changes some global data, which will
         # be accessed by doctests in a module
-        pytester.makeconftest(
+        testdir.makeconftest(
             """
             import pytest
             import sys
@@ -1420,7 +1184,7 @@ class TestDoctestAutoUseFixtures:
                 del sys.pytest_session_data
         """
         )
-        pytester.makepyfile(
+        testdir.makepyfile(
             foo="""
             import sys
 
@@ -1435,56 +1199,27 @@ class TestDoctestAutoUseFixtures:
               '''
         """
         )
-        result = pytester.runpytest("--doctest-modules")
+        result = testdir.runpytest("--doctest-modules")
         result.stdout.fnmatch_lines(["*2 passed*"])
-
-    def test_doctest_and_python_fixtures_not_shared(self, pytester: Pytester) -> None:
-        """Fixture scopes are not shared between doctest and python modules.
-
-        This test is not meant as a hard behavioral test -- sharing scope is
-        also an acceptable behavior (see #14533). But this test ensures and
-        behavior change is done knowingly.
-        """
-        pytester.makepyfile(
-            r"""
-            import pytest
-
-            @pytest.fixture(scope="session", autouse=True)
-            def auto():
-                with open("out", "a", encoding="utf-8") as f:
-                    f.write("RUN\n")
-
-            def test():
-                pass
-
-            def func():
-                '''My function.
-
-                >>> 1 + 1
-                2
-                '''
-        """
-        )
-        result = pytester.runpytest("--doctest-modules")
-        result.assert_outcomes(passed=2)
-        assert Path("out").read_text("utf-8").split() == ["RUN"] * 2
 
     @pytest.mark.parametrize("scope", SCOPES)
     @pytest.mark.parametrize("enable_doctest", [True, False])
-    def test_fixture_scopes(self, pytester, scope, enable_doctest):
+    def test_fixture_scopes(self, testdir, scope, enable_doctest):
         """Test that auto-use fixtures work properly with doctest modules.
         See #1057 and #1100.
         """
-        pytester.makeconftest(
-            f"""
+        testdir.makeconftest(
+            """
             import pytest
 
             @pytest.fixture(autouse=True, scope="{scope}")
             def auto(request):
                 return 99
-        """
+        """.format(
+                scope=scope
+            )
         )
-        pytester.makepyfile(
+        testdir.makepyfile(
             test_1='''
             def test_foo():
                 """
@@ -1497,52 +1232,54 @@ class TestDoctestAutoUseFixtures:
         )
         params = ("--doctest-modules",) if enable_doctest else ()
         passes = 3 if enable_doctest else 2
-        result = pytester.runpytest(*params)
-        result.stdout.fnmatch_lines([f"*=== {passes} passed in *"])
+        result = testdir.runpytest(*params)
+        result.stdout.fnmatch_lines(["*=== %d passed in *" % passes])
 
     @pytest.mark.parametrize("scope", SCOPES)
     @pytest.mark.parametrize("autouse", [True, False])
     @pytest.mark.parametrize("use_fixture_in_doctest", [True, False])
     def test_fixture_module_doctest_scopes(
-        self, pytester, scope, autouse, use_fixture_in_doctest
+        self, testdir, scope, autouse, use_fixture_in_doctest
     ):
         """Test that auto-use fixtures work properly with doctest files.
         See #1057 and #1100.
         """
-        pytester.makeconftest(
-            f"""
+        testdir.makeconftest(
+            """
             import pytest
 
             @pytest.fixture(autouse={autouse}, scope="{scope}")
             def auto(request):
                 return 99
-        """
+        """.format(
+                scope=scope, autouse=autouse
+            )
         )
         if use_fixture_in_doctest:
-            pytester.maketxtfile(
+            testdir.maketxtfile(
                 test_doc="""
                 >>> getfixture('auto')
                 99
             """
             )
         else:
-            pytester.maketxtfile(
+            testdir.maketxtfile(
                 test_doc="""
                 >>> 1 + 1
                 2
             """
             )
-        result = pytester.runpytest("--doctest-modules")
+        result = testdir.runpytest("--doctest-modules")
         result.stdout.no_fnmatch_line("*FAILURES*")
         result.stdout.fnmatch_lines(["*=== 1 passed in *"])
 
     @pytest.mark.parametrize("scope", SCOPES)
-    def test_auto_use_request_attributes(self, pytester, scope):
+    def test_auto_use_request_attributes(self, testdir, scope):
         """Check that all attributes of a request in an autouse fixture
         behave as expected when requested for a doctest item.
         """
-        pytester.makeconftest(
-            f"""
+        testdir.makeconftest(
+            """
             import pytest
 
             @pytest.fixture(autouse=True, scope="{scope}")
@@ -1554,96 +1291,71 @@ class TestDoctestAutoUseFixtures:
                 if "{scope}" == 'function':
                     assert request.function is None
                 return 99
-        """
+        """.format(
+                scope=scope
+            )
         )
-        pytester.maketxtfile(
+        testdir.maketxtfile(
             test_doc="""
             >>> 1 + 1
             2
         """
         )
-        result = pytester.runpytest("--doctest-modules")
+        result = testdir.runpytest("--doctest-modules")
         str(result.stdout.no_fnmatch_line("*FAILURES*"))
         result.stdout.fnmatch_lines(["*=== 1 passed in *"])
 
-    @pytest.mark.parametrize("scope", [*SCOPES, "package"])
-    def test_auto_use_defined_in_same_module(
-        self, pytester: Pytester, scope: str
-    ) -> None:
-        """Autouse fixtures defined in the same module as the doctest get picked
-        up properly.
-
-        Regression test for #11929.
-        """
-        pytester.makepyfile(
-            f"""
-            import pytest
-
-            AUTO = "the fixture did not run"
-
-            @pytest.fixture(autouse=True, scope="{scope}")
-            def auto(request):
-                global AUTO
-                AUTO = "the fixture ran"
-
-            def my_doctest():
-                '''My doctest.
-
-                >>> my_doctest()
-                'the fixture ran'
-                '''
-                return AUTO
-            """
-        )
-        result = pytester.runpytest("--doctest-modules")
-        result.assert_outcomes(passed=1)
-
 
 class TestDoctestNamespaceFixture:
+
     SCOPES = ["module", "session", "class", "function"]
 
     @pytest.mark.parametrize("scope", SCOPES)
-    def test_namespace_doctestfile(self, pytester, scope):
+    def test_namespace_doctestfile(self, testdir, scope):
         """
         Check that inserting something into the namespace works in a
         simple text file doctest
         """
-        pytester.makeconftest(
-            f"""
+        testdir.makeconftest(
+            """
             import pytest
             import contextlib
 
             @pytest.fixture(autouse=True, scope="{scope}")
             def add_contextlib(doctest_namespace):
                 doctest_namespace['cl'] = contextlib
-        """
+        """.format(
+                scope=scope
+            )
         )
-        p = pytester.maketxtfile(
+        p = testdir.maketxtfile(
             """
             >>> print(cl.__name__)
             contextlib
         """
         )
-        reprec = pytester.inline_run(p)
+        reprec = testdir.inline_run(p)
         reprec.assertoutcome(passed=1)
 
     @pytest.mark.parametrize("scope", SCOPES)
-    def test_namespace_pyfile(self, pytester, scope):
+    def test_namespace_pyfile(self, testdir, scope):
         """
         Check that inserting something into the namespace works in a
         simple Python file docstring doctest
         """
-        pytester.makeconftest(
-            f"""
+        testdir.makeconftest(
+            """
             import pytest
             import contextlib
 
             @pytest.fixture(autouse=True, scope="{scope}")
             def add_contextlib(doctest_namespace):
                 doctest_namespace['cl'] = contextlib
-        """
+        """.format(
+                scope=scope
+            )
         )
-        p = pytester.makepyfile(
+        p = testdir.makepyfile(
             """
             def foo():
                 '''
@@ -1652,68 +1364,13 @@ class TestDoctestNamespaceFixture:
                 '''
         """
         )
-        reprec = pytester.inline_run(p, "--doctest-modules")
+        reprec = testdir.inline_run(p, "--doctest-modules")
         reprec.assertoutcome(passed=1)
-
-    def test_namespace_fixture_from_rootdir_when_modules_outside_rootdir(
-        self, pytester: Pytester
-    ) -> None:
-        """doctest_namespace injection from a conftest in the rootdir still
-        applies when the doctest modules are collected from outside the
-        rootdir.
-
-        Regression test for #14683: setting ``--rootdir`` to a subdirectory
-        while collecting modules from a parent directory made the rootdir
-        conftest's ``doctest_namespace`` injection invisible.
-        """
-        testing = pytester.path / "xclim" / "testing"
-        testing.mkdir(parents=True)
-        testing.joinpath("conftest.py").write_text(
-            textwrap.dedent(
-                """\
-                import pytest
-
-                @pytest.fixture(autouse=True, scope="session")
-                def add_var(doctest_namespace):
-                    doctest_namespace["my_var"] = 42
-                """
-            ),
-            encoding="utf-8",
-        )
-        core = pytester.path / "xclim" / "core"
-        core.mkdir()
-        core.joinpath("mod.py").write_text(
-            textwrap.dedent(
-                """\
-                def func():
-                    '''
-                    >>> my_var
-                    42
-                    '''
-                """
-            ),
-            encoding="utf-8",
-        )
-
-        testing.joinpath("pytest.ini").write_text("[pytest]\n", encoding="utf-8")
-
-        # The config file sits next to the conftest at the rootdir, and the
-        # collection argument (``xclim``) is a *parent* of the rootdir
-        # (``xclim/testing``) -- the exact setup from #14683.
-        result = pytester.runpytest(
-            "--rootdir",
-            str(testing),
-            "--config-file",
-            str(testing / "pytest.ini"),
-            "--doctest-modules",
-            "xclim",
-        )
-        result.assert_outcomes(passed=1)
 
 
 class TestDoctestReportingOption:
-    def _run_doctest_report(self, pytester, format):
-        pytester.makepyfile(
+    def _run_doctest_report(self, testdir, format):
+        testdir.makepyfile(
             """
             def foo():
                 '''
@@ -1729,17 +1386,17 @@ class TestDoctestReportingOption:
                       '2  3  6')
             """
         )
-        return pytester.runpytest("--doctest-modules", "--doctest-report", format)
+        return testdir.runpytest("--doctest-modules", "--doctest-report", format)
 
     @pytest.mark.parametrize("format", ["udiff", "UDIFF", "uDiFf"])
-    def test_doctest_report_udiff(self, pytester, format):
-        result = self._run_doctest_report(pytester, format)
+    def test_doctest_report_udiff(self, testdir, format):
+        result = self._run_doctest_report(testdir, format)
         result.stdout.fnmatch_lines(
             ["     0  1  4", "    -1  2  4", "    +1  2  5", "     2  3  6"]
         )
 
-    def test_doctest_report_cdiff(self, pytester: Pytester):
-        result = self._run_doctest_report(pytester, "cdiff")
+    def test_doctest_report_cdiff(self, testdir):
+        result = self._run_doctest_report(testdir, "cdiff")
         result.stdout.fnmatch_lines(
             [
                 "         a  b",
@@ -1754,8 +1411,8 @@ class TestDoctestReportingOption:
             ]
         )
 
-    def test_doctest_report_ndiff(self, pytester: Pytester):
-        result = self._run_doctest_report(pytester, "ndiff")
+    def test_doctest_report_ndiff(self, testdir):
+        result = self._run_doctest_report(testdir, "ndiff")
         result.stdout.fnmatch_lines(
             [
                 "         a  b",
@@ -1769,8 +1426,8 @@ class TestDoctestReportingOption:
         )
 
     @pytest.mark.parametrize("format", ["none", "only_first_failure"])
-    def test_doctest_report_none_or_only_first_failure(self, pytester, format):
-        result = self._run_doctest_report(pytester, format)
+    def test_doctest_report_none_or_only_first_failure(self, testdir, format):
+        result = self._run_doctest_report(testdir, format)
         result.stdout.fnmatch_lines(
             [
                 "Expected:",
@@ -1786,8 +1443,8 @@ class TestDoctestReportingOption:
             ]
         )
 
-    def test_doctest_report_invalid(self, pytester: Pytester):
-        result = self._run_doctest_report(pytester, "obviously_invalid_format")
+    def test_doctest_report_invalid(self, testdir):
+        result = self._run_doctest_report(testdir, "obviously_invalid_format")
         result.stderr.fnmatch_lines(
             [
                 "*error: argument --doctest-report: invalid choice: 'obviously_invalid_format' (choose from*"
@@ -1796,19 +1453,21 @@ class TestDoctestReportingOption:
 
 
 @pytest.mark.parametrize("mock_module", ["mock", "unittest.mock"])
-def test_doctest_mock_objects_dont_recurse_missbehaved(mock_module, pytester: Pytester):
+def test_doctest_mock_objects_dont_recurse_missbehaved(mock_module, testdir):
     pytest.importorskip(mock_module)
-    pytester.makepyfile(
-        f"""
+    testdir.makepyfile(
+        """
         from {mock_module} import call
         class Example(object):
             '''
             >>> 1 + 1
             2
             '''
-        """
+        """.format(
+            mock_module=mock_module
+        )
     )
-    result = pytester.runpytest("--doctest-modules")
+    result = testdir.runpytest("--doctest-modules")
     result.stdout.fnmatch_lines(["* 1 passed *"])
 
 
@@ -1818,17 +1477,10 @@ class Broken:
 
 
 @pytest.mark.parametrize(  # pragma: no branch (lambdas are not called)
-    "stop",
-    [
-        None,
-        pytest.param(_is_mocked, id="is_mocked"),
-        pytest.param(lambda f: None, id="lambda_none"),
-        pytest.param(lambda f: False, id="lambda_false"),
-        pytest.param(lambda f: True, id="lambda_true"),
-    ],
+    "stop", [None, _is_mocked, lambda f: None, lambda f: False, lambda f: True]
 )
 def test_warning_on_unwrap_of_broken_object(
-    stop: Callable[[object], object] | None,
+    stop: Optional[Callable[[object], object]]
 ) -> None:
     bad_instance = Broken()
     assert inspect.unwrap.__module__ == "inspect"
@@ -1842,35 +1494,25 @@ def test_warning_on_unwrap_of_broken_object(
     assert inspect.unwrap.__module__ == "inspect"
 
 
-def test_is_setup_py_not_named_setup_py(tmp_path: Path) -> None:
-    not_setup_py = tmp_path.joinpath("not_setup.py")
-    not_setup_py.write_text(
-        'from setuptools import setup; setup(name="foo")', encoding="utf-8"
-    )
+def test_is_setup_py_not_named_setup_py(tmpdir):
+    not_setup_py = tmpdir.join("not_setup.py")
+    not_setup_py.write('from setuptools import setup; setup(name="foo")')
     assert not _is_setup_py(not_setup_py)
 
 
 @pytest.mark.parametrize("mod", ("setuptools", "distutils.core"))
-def test_is_setup_py_is_a_setup_py(tmp_path: Path, mod: str) -> None:
-    setup_py = tmp_path.joinpath("setup.py")
-    setup_py.write_text(f'from {mod} import setup; setup(name="foo")', "utf-8")
+def test_is_setup_py_is_a_setup_py(tmpdir, mod):
+    setup_py = tmpdir.join("setup.py")
+    setup_py.write('from {} import setup; setup(name="foo")'.format(mod))
     assert _is_setup_py(setup_py)
 
 
 @pytest.mark.parametrize("mod", ("setuptools", "distutils.core"))
-def test_is_setup_py_different_encoding(tmp_path: Path, mod: str) -> None:
-    setup_py = tmp_path.joinpath("setup.py")
+def test_is_setup_py_different_encoding(tmpdir, mod):
+    setup_py = tmpdir.join("setup.py")
     contents = (
         "# -*- coding: cp1252 -*-\n"
-        f'from {mod} import setup; setup(name="foo", description="€")\n'
+        'from {} import setup; setup(name="foo", description="€")\n'.format(mod)
     )
-    setup_py.write_bytes(contents.encode("cp1252"))
+    setup_py.write_binary(contents.encode("cp1252"))
     assert _is_setup_py(setup_py)
-
-
-@pytest.mark.parametrize(
-    "name, expected", [("__main__.py", True), ("__init__.py", False)]
-)
-def test_is_main_py(tmp_path: Path, name: str, expected: bool) -> None:
-    dunder_main = tmp_path.joinpath(name)
-    assert _is_main_py(dunder_main) == expected

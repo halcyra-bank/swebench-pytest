@@ -1,21 +1,22 @@
-# mypy: allow-untyped-defs
-from __future__ import annotations
-
+# flake8: noqa
+# disable flake check on this file because some constructs are strange
+# or redundant on purpose and can't be disable on a line-by-line basis
 import ast
 import inspect
 import linecache
-from pathlib import Path
 import sys
 import textwrap
+from types import CodeType
 from typing import Any
-from unittest.mock import patch
+from typing import Dict
+from typing import Optional
 
-from _pytest._code import Code
-from _pytest._code import Frame
+import py.path
+
+import _pytest._code
+import pytest
 from _pytest._code import getfslineno
 from _pytest._code import Source
-from _pytest.pathlib import import_path
-import pytest
 
 
 def test_source_str_function() -> None:
@@ -34,7 +35,7 @@ def test_source_str_function() -> None:
 
 
 def test_source_from_function() -> None:
-    source = Source(test_source_str_function)
+    source = _pytest._code.Source(test_source_str_function)
     assert str(source).startswith("def test_source_str_function() -> None:")
 
 
@@ -43,13 +44,13 @@ def test_source_from_method() -> None:
         def test_method(self):
             pass
 
-    source = Source(TestClass().test_method)
+    source = _pytest._code.Source(TestClass().test_method)
     assert source.lines == ["def test_method(self):", "    pass"]
 
 
 def test_source_from_lines() -> None:
     lines = ["a \n", "b\n", "c"]
-    source = Source(lines)
+    source = _pytest._code.Source(lines)
     assert source.lines == ["a ", "b", "c"]
 
 
@@ -57,7 +58,7 @@ def test_source_from_inner_function() -> None:
     def f():
         raise NotImplementedError()
 
-    source = Source(f)
+    source = _pytest._code.Source(f)
     assert str(source).startswith("def f():")
 
 
@@ -212,15 +213,14 @@ class TestSourceParsing:
 
     def test_getstatementrange_with_syntaxerror_issue7(self) -> None:
         source = Source(":")
-        with pytest.raises(SyntaxError):
-            source.getstatementrange(0)
+        pytest.raises(SyntaxError, lambda: source.getstatementrange(0))
 
 
 def test_getstartingblock_singleline() -> None:
     class A:
         def __init__(self, *args) -> None:
             frame = sys._getframe(1)
-            self.source = Frame(frame).statement
+            self.source = _pytest._code.Frame(frame).statement
 
     x = A("x", "y")
 
@@ -238,7 +238,7 @@ def test_getline_finally() -> None:
             c(1)  # type: ignore
         finally:
             if teardown:
-                teardown()  # type: ignore[unreachable]
+                teardown()
     source = excinfo.traceback[-1].statement
     assert str(source).strip() == "c(1)  # type: ignore"
 
@@ -250,13 +250,13 @@ def test_getfuncsource_dynamic() -> None:
     def g():
         pass  # pragma: no cover
 
-    f_source = Source(f)
-    g_source = Source(g)
+    f_source = _pytest._code.Source(f)
+    g_source = _pytest._code.Source(g)
     assert str(f_source).strip() == "def f():\n    raise NotImplementedError()"
     assert str(g_source).strip() == "def g():\n    pass  # pragma: no cover"
 
 
-def test_getfuncsource_with_multiline_string() -> None:
+def test_getfuncsource_with_multine_string() -> None:
     def f():
         c = """while True:
     pass
@@ -268,7 +268,7 @@ def test_getfuncsource_with_multiline_string() -> None:
     pass
 """
 '''
-    assert str(Source(f)) == expected.rstrip()
+    assert str(_pytest._code.Source(f)) == expected.rstrip()
 
 
 def test_deindent() -> None:
@@ -285,20 +285,19 @@ def test_deindent() -> None:
     assert lines == ["def f():", "    def g():", "        pass"]
 
 
-def test_source_of_class_at_eof_without_newline(_sys_snapshot, tmp_path: Path) -> None:
+def test_source_of_class_at_eof_without_newline(tmpdir, _sys_snapshot) -> None:
     # this test fails because the implicit inspect.getsource(A) below
     # does not return the "x = 1" last line.
-    source = Source(
+    source = _pytest._code.Source(
         """
-        class A:
+        class A(object):
             def method(self):
                 x = 1
     """
     )
-    path = tmp_path.joinpath("a.py")
-    path.write_text(str(source), encoding="utf-8")
-    mod: Any = import_path(path, root=tmp_path, consider_namespace_packages=False)
-    s2 = Source(mod.A)
+    path = tmpdir.join("a.py")
+    path.write(source)
+    s2 = _pytest._code.Source(tmpdir.join("a.py").pyimport().A)
     assert str(source).strip() == str(s2).strip()
 
 
@@ -331,49 +330,19 @@ def test_findsource(monkeypatch) -> None:
     lines = ["if 1:\n", "    def x():\n", "          pass\n"]
     co = compile("".join(lines), filename, "exec")
 
-    monkeypatch.setitem(linecache.cache, filename, (1, None, lines, filename))
+    # Type ignored because linecache.cache is private.
+    monkeypatch.setitem(linecache.cache, filename, (1, None, lines, filename))  # type: ignore[attr-defined]
 
     src, lineno = findsource(co)
     assert src is not None
     assert "if 1:" in str(src)
 
-    d: dict[str, Any] = {}
+    d = {}  # type: Dict[str, Any]
     eval(co, d)
     src, lineno = findsource(d["x"])
     assert src is not None
     assert "if 1:" in str(src)
     assert src[lineno] == "    def x():"
-
-
-def test_findsource_filename_relative_to_syspath_entry(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """findsource() falls back to searching sys.path for code objects whose
-    co_filename is relative to a directory other than the cwd, like the
-    standard traceback module does (#1139).
-
-    This happens e.g. with compiled Cython modules, whose code objects
-    carry paths relative to the project root, when pytest is run from a
-    subdirectory.
-    """
-    from _pytest._code.source import findsource
-
-    filename = "findsource_syspath_demo.py"
-    lines = ["def f():\n", "    return 1\n"]
-    (tmp_path / filename).write_text("".join(lines), encoding="utf-8")
-    co = compile("".join(lines), filename, "exec")
-    d: dict[str, Any] = {}
-    eval(co, d)
-
-    empty = tmp_path / "empty"
-    empty.mkdir()
-    monkeypatch.chdir(empty)
-    monkeypatch.syspath_prepend(str(tmp_path))
-
-    src, lineno = findsource(d["f"].__code__)
-    assert src is not None
-    assert lineno == 0
-    assert src[lineno] == "def f():"
 
 
 def test_getfslineno() -> None:
@@ -382,8 +351,8 @@ def test_getfslineno() -> None:
 
     fspath, lineno = getfslineno(f)
 
-    assert isinstance(fspath, Path)
-    assert fspath.name == "test_source.py"
+    assert isinstance(fspath, py.path.local)
+    assert fspath.basename == "test_source.py"
     assert lineno == f.__code__.co_firstlineno - 1  # see findsource
 
     class A:
@@ -392,8 +361,8 @@ def test_getfslineno() -> None:
     fspath, lineno = getfslineno(A)
 
     _, A_lineno = inspect.findsource(A)
-    assert isinstance(fspath, Path)
-    assert fspath.name == "test_source.py"
+    assert isinstance(fspath, py.path.local)
+    assert fspath.basename == "test_source.py"
     assert lineno == A_lineno
 
     assert getfslineno(3) == ("", -1)
@@ -402,40 +371,42 @@ def test_getfslineno() -> None:
         pass
 
     B.__name__ = B.__qualname__ = "B2"
-    # Since Python 3.13 this started working.
-    if sys.version_info >= (3, 13):
-        assert getfslineno(B)[1] != -1
+    assert getfslineno(B)[1] == -1
+
+    co = compile("...", "", "eval")
+    assert co.co_filename == ""
+
+    if hasattr(sys, "pypy_version_info"):
+        assert getfslineno(co) == ("", -1)
     else:
-        assert getfslineno(B)[1] == -1
+        assert getfslineno(co) == ("", 0)
 
 
 def test_code_of_object_instance_with_call() -> None:
     class A:
         pass
 
-    with pytest.raises(TypeError):
-        Source(A())
+    pytest.raises(TypeError, lambda: _pytest._code.Source(A()))
 
     class WithCall:
         def __call__(self) -> None:
             pass
 
-    code = Code.from_function(WithCall())
+    code = _pytest._code.Code(WithCall())
     assert "pass" in str(code.source())
 
     class Hello:
         def __call__(self) -> None:
             pass
 
-    with pytest.raises(TypeError):
-        Code.from_function(Hello)
+    pytest.raises(TypeError, lambda: _pytest._code.Code(Hello))
 
 
 def getstatement(lineno: int, source) -> Source:
     from _pytest._code.source import getstatementrange_ast
 
-    src = Source(source)
-    _ast, start, end = getstatementrange_ast(lineno, src)
+    src = _pytest._code.Source(source)
+    ast, start, end = getstatementrange_ast(lineno, src)
     return src[start:end]
 
 
@@ -454,7 +425,7 @@ def test_comment_and_no_newline_at_end() -> None:
             "# vim: filetype=pyopencl:fdm=marker",
         ]
     )
-    _ast, _start, end = getstatementrange_ast(1, source)
+    ast, start, end = getstatementrange_ast(1, source)
     assert end == 2
 
 
@@ -478,9 +449,14 @@ comment 4
 '''
     for line in range(2, 6):
         assert str(getstatement(line, source)) == "    x = 1"
-    for line in range(6, 8):
+    if sys.version_info >= (3, 8) or hasattr(sys, "pypy_version_info"):
+        tqs_start = 8
+    else:
+        tqs_start = 10
+        assert str(getstatement(10, source)) == '"""'
+    for line in range(6, tqs_start):
         assert str(getstatement(line, source)) == "    assert False"
-    for line in range(8, 10):
+    for line in range(tqs_start, 10):
         assert str(getstatement(line, source)) == '"""\ncomment 4\n"""'
 
 
@@ -498,6 +474,7 @@ def test_comment_in_statement() -> None:
 
 def test_source_with_decorator() -> None:
     """Test behavior with Source / Code().source with regard to decorators."""
+    from _pytest.compat import get_real_func
 
     @pytest.mark.foo
     def deco_mark():
@@ -511,14 +488,14 @@ def test_source_with_decorator() -> None:
     def deco_fixture():
         assert False
 
-    src = inspect.getsource(deco_fixture._get_wrapped_function())
+    src = inspect.getsource(deco_fixture)
     assert src == "    @pytest.fixture\n    def deco_fixture():\n        assert False\n"
-    # Make sure the decorator is not a wrapped function
-    assert not str(Source(deco_fixture)).startswith("@functools.wraps(function)")
+    # currenly Source does not unwrap decorators, testing the
+    # existing behavior here for explicitness, but perhaps we should revisit/change this
+    # in the future
+    assert str(Source(deco_fixture)).startswith("@functools.wraps(function)")
     assert (
-        textwrap.indent(str(Source(deco_fixture._get_wrapped_function())), "    ")
-        + "\n"
-        == src
+        textwrap.indent(str(Source(get_real_func(deco_fixture))), "    ") + "\n" == src
     )
 
 
@@ -647,19 +624,6 @@ def something():
     assert str(source) == "def func(): raise ValueError(42)"
 
 
-def test_decorator() -> None:
-    s = """\
-def foo(f):
-    pass
-
-@foo
-def bar():
-    pass
-    """
-    source = getstatement(3, s)
-    assert "@foo" in str(source)
-
-
 def XXX_test_expression_multiline() -> None:
     source = """\
 something
@@ -673,7 +637,7 @@ def test_getstartingblock_multiline() -> None:
     class A:
         def __init__(self, *args):
             frame = sys._getframe(1)
-            self.source = Frame(frame).statement
+            self.source = _pytest._code.Frame(frame).statement
 
     # fmt: off
     x = A('x',
@@ -683,44 +647,3 @@ def test_getstartingblock_multiline() -> None:
     # fmt: on
     values = [i for i in x.source.lines if i.strip()]
     assert len(values) == 4
-
-
-def test_patched_compile() -> None:
-    # ensure Source doesn't break
-    # when compile() modifies code dynamically
-    from builtins import compile
-
-    def patched_compile1(_, *args, **kwargs):
-        return compile("", *args, **kwargs)
-
-    with patch("builtins.compile", new=patched_compile1):
-        Source(patched_compile1).getstatement(1)
-
-    # fmt: off
-    def patched_compile2(_, *args, **kwargs):
-
-        # first line of this function (the one above this one) must be empty
-        # LINES must be equal or higher than number of lines of this function
-        LINES = 99
-        return compile("\ndef a():\n" + "\n" * LINES + "    pass", *args, **kwargs)
-    # fmt: on
-
-    with patch("builtins.compile", new=patched_compile2):
-        Source(patched_compile2).getstatement(1)
-
-
-def test_statement_linenos_are_memoized_per_node() -> None:
-    """The statement index of a module is reused across traceback entries (#10745)."""
-    from _pytest._code.source import _statement_linenos
-    from _pytest._code.source import get_statement_startend2
-
-    node = ast.parse("x = 1\nif x:\n    y = 2\n")
-    values = _statement_linenos(node)
-    assert values == [0, 1, 2]
-    # A second call reuses the very same list instead of walking the tree again.
-    assert _statement_linenos(node) is values
-    assert get_statement_startend2(1, node) == (1, 2)
-
-    other = ast.parse("z = 3\n")
-    assert _statement_linenos(other) == [0]
-    assert _statement_linenos(node) is values

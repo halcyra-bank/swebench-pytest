@@ -1,18 +1,14 @@
-# mypy: allow-untyped-defs
-from __future__ import annotations
-
 import pytest
 
 
 class MyFile(pytest.File):
     def collect(self):
-        return [MyItem.from_parent(name="hello", parent=self)]
+        return [MyItem("hello", parent=self)]
 
 
-def pytest_collect_file(file_path, parent):
-    return MyFile.from_parent(path=file_path, parent=parent)
+def pytest_collect_file(path, parent):
+    return MyFile(path, parent)
 
 
 class MyItem(pytest.Item):
-    def runtest(self):
-        raise NotImplementedError()
+    pass

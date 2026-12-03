@@ -1,11 +1,7 @@
-# mypy: allow-untyped-defs
-from __future__ import annotations
-
 import sys
 
-from _pytest.config import ExitCode
-from _pytest.pytester import Pytester
 import pytest
+from _pytest.config import ExitCode
 
 
 @pytest.fixture(params=["--setup-only", "--setup-plan", "--setup-show"], scope="module")
@@ -13,10 +9,8 @@ def mode(request):
     return request.param
 
 
-def test_show_only_active_fixtures(
-    pytester: Pytester, mode, dummy_yaml_custom_test
-) -> None:
-    pytester.makepyfile(
+def test_show_only_active_fixtures(testdir, mode, dummy_yaml_custom_test):
+    testdir.makepyfile(
         '''
         import pytest
         @pytest.fixture
@@ -30,7 +24,7 @@ def test_show_only_active_fixtures(
     '''
     )
 
-    result = pytester.runpytest(mode)
+    result = testdir.runpytest(mode)
     assert result.ret == 0
 
     result.stdout.fnmatch_lines(
@@ -39,8 +33,8 @@ def test_show_only_active_fixtures(
     result.stdout.no_fnmatch_line("*_arg0*")
 
 
-def test_show_different_scopes(pytester: Pytester, mode) -> None:
-    p = pytester.makepyfile(
+def test_show_different_scopes(testdir, mode):
+    p = testdir.makepyfile(
         '''
         import pytest
         @pytest.fixture
@@ -54,7 +48,7 @@ def test_show_different_scopes(pytester: Pytester, mode) -> None:
     '''
     )
 
-    result = pytester.runpytest(mode, p)
+    result = testdir.runpytest(mode, p)
     assert result.ret == 0
 
     result.stdout.fnmatch_lines(
@@ -68,8 +62,8 @@ def test_show_different_scopes(pytester: Pytester, mode) -> None:
     )
 
 
-def test_show_nested_fixtures(pytester: Pytester, mode) -> None:
-    pytester.makeconftest(
+def test_show_nested_fixtures(testdir, mode):
+    testdir.makeconftest(
         '''
         import pytest
         @pytest.fixture(scope='session')
@@ -77,7 +71,7 @@ def test_show_nested_fixtures(pytester: Pytester, mode) -> None:
             """session scoped fixture"""
         '''
     )
-    p = pytester.makepyfile(
+    p = testdir.makepyfile(
         '''
         import pytest
         @pytest.fixture(scope='function')
@@ -88,7 +82,7 @@ def test_show_nested_fixtures(pytester: Pytester, mode) -> None:
     '''
     )
 
-    result = pytester.runpytest(mode, p)
+    result = testdir.runpytest(mode, p)
     assert result.ret == 0
 
     result.stdout.fnmatch_lines(
@@ -102,8 +96,8 @@ def test_show_nested_fixtures(pytester: Pytester, mode) -> None:
     )
 
 
-def test_show_fixtures_with_autouse(pytester: Pytester, mode) -> None:
-    p = pytester.makepyfile(
+def test_show_fixtures_with_autouse(testdir, mode):
+    p = testdir.makepyfile(
         '''
         import pytest
         @pytest.fixture
@@ -117,7 +111,7 @@ def test_show_fixtures_with_autouse(pytester: Pytester, mode) -> None:
     '''
     )
 
-    result = pytester.runpytest(mode, p)
+    result = testdir.runpytest(mode, p)
     assert result.ret == 0
 
     result.stdout.fnmatch_lines(
@@ -129,8 +123,8 @@ def test_show_fixtures_with_autouse(pytester: Pytester, mode) -> None:
     )
 
 
-def test_show_fixtures_with_parameters(pytester: Pytester, mode) -> None:
-    pytester.makeconftest(
+def test_show_fixtures_with_parameters(testdir, mode):
+    testdir.makeconftest(
         '''
         import pytest
         @pytest.fixture(scope='session', params=['foo', 'bar'])
@@ -138,7 +132,7 @@ def test_show_fixtures_with_parameters(pytester: Pytester, mode) -> None:
             """session scoped fixture"""
         '''
     )
-    p = pytester.makepyfile(
+    p = testdir.makepyfile(
         '''
         import pytest
         @pytest.fixture(scope='function')
@@ -149,7 +143,7 @@ def test_show_fixtures_with_parameters(pytester: Pytester, mode) -> None:
     '''
     )
 
-    result = pytester.runpytest(mode, p)
+    result = testdir.runpytest(mode, p)
     assert result.ret == 0
 
     result.stdout.fnmatch_lines(
@@ -162,8 +156,8 @@ def test_show_fixtures_with_parameters(pytester: Pytester, mode) -> None:
     )
 
 
-def test_show_fixtures_with_parameter_ids(pytester: Pytester, mode) -> None:
-    pytester.makeconftest(
+def test_show_fixtures_with_parameter_ids(testdir, mode):
+    testdir.makeconftest(
         '''
         import pytest
         @pytest.fixture(
@@ -172,7 +166,7 @@ def test_show_fixtures_with_parameter_ids(pytester: Pytester, mode) -> None:
             """session scoped fixture"""
         '''
     )
-    p = pytester.makepyfile(
+    p = testdir.makepyfile(
         '''
         import pytest
         @pytest.fixture(scope='function')
@@ -183,7 +177,7 @@ def test_show_fixtures_with_parameter_ids(pytester: Pytester, mode) -> None:
     '''
     )
 
-    result = pytester.runpytest(mode, p)
+    result = testdir.runpytest(mode, p)
     assert result.ret == 0
 
     result.stdout.fnmatch_lines(
@@ -191,8 +185,8 @@ def test_show_fixtures_with_parameter_ids(pytester: Pytester, mode) -> None:
     )
 
 
-def test_show_fixtures_with_parameter_ids_function(pytester: Pytester, mode) -> None:
-    p = pytester.makepyfile(
+def test_show_fixtures_with_parameter_ids_function(testdir, mode):
+    p = testdir.makepyfile(
         """
         import pytest
         @pytest.fixture(params=['foo', 'bar'], ids=lambda p: p.upper())
@@ -203,7 +197,7 @@ def test_show_fixtures_with_parameter_ids_function(pytester: Pytester, mode) -> 
     """
     )
 
-    result = pytester.runpytest(mode, p)
+    result = testdir.runpytest(mode, p)
     assert result.ret == 0
 
     result.stdout.fnmatch_lines(
@@ -211,8 +205,8 @@ def test_show_fixtures_with_parameter_ids_function(pytester: Pytester, mode) -> 
     )
 
 
-def test_dynamic_fixture_request(pytester: Pytester) -> None:
-    p = pytester.makepyfile(
+def test_dynamic_fixture_request(testdir):
+    p = testdir.makepyfile(
         """
         import pytest
         @pytest.fixture()
@@ -226,7 +220,7 @@ def test_dynamic_fixture_request(pytester: Pytester) -> None:
     """
     )
 
-    result = pytester.runpytest("--setup-only", p)
+    result = testdir.runpytest("--setup-only", p)
     assert result.ret == 0
 
     result.stdout.fnmatch_lines(
@@ -237,8 +231,8 @@ def test_dynamic_fixture_request(pytester: Pytester) -> None:
     )
 
 
-def test_capturing(pytester: Pytester) -> None:
-    p = pytester.makepyfile(
+def test_capturing(testdir):
+    p = testdir.makepyfile(
         """
         import pytest, sys
         @pytest.fixture()
@@ -253,15 +247,15 @@ def test_capturing(pytester: Pytester) -> None:
     """
     )
 
-    result = pytester.runpytest("--setup-only", p)
+    result = testdir.runpytest("--setup-only", p)
     result.stdout.fnmatch_lines(
         ["this should be captured", "this should also be captured"]
     )
 
 
-def test_show_fixtures_and_execute_test(pytester: Pytester) -> None:
-    """Verify that setups are shown and tests are executed."""
-    p = pytester.makepyfile(
+def test_show_fixtures_and_execute_test(testdir):
+    """ Verifies that setups are shown and tests are executed. """
+    p = testdir.makepyfile(
         """
         import pytest
         @pytest.fixture
@@ -272,16 +266,16 @@ def test_show_fixtures_and_execute_test(pytester: Pytester) -> None:
     """
     )
 
-    result = pytester.runpytest("--setup-show", p)
+    result = testdir.runpytest("--setup-show", p)
     assert result.ret == 1
 
     result.stdout.fnmatch_lines(
-        ["*SETUP    F arg*", "*test_arg (fixtures used: arg) F*", "*TEARDOWN F arg*"]
+        ["*SETUP    F arg*", "*test_arg (fixtures used: arg)F*", "*TEARDOWN F arg*"]
     )
 
 
-def test_setup_show_with_KeyboardInterrupt_in_test(pytester: Pytester) -> None:
-    p = pytester.makepyfile(
+def test_setup_show_with_KeyboardInterrupt_in_test(testdir):
+    p = testdir.makepyfile(
         """
         import pytest
         @pytest.fixture
@@ -291,7 +285,7 @@ def test_setup_show_with_KeyboardInterrupt_in_test(pytester: Pytester) -> None:
             raise KeyboardInterrupt()
     """
     )
-    result = pytester.runpytest("--setup-show", p, no_reraise_ctrlc=True)
+    result = testdir.runpytest("--setup-show", p, no_reraise_ctrlc=True)
     result.stdout.fnmatch_lines(
         [
             "*SETUP    F arg*",
@@ -304,9 +298,9 @@ def test_setup_show_with_KeyboardInterrupt_in_test(pytester: Pytester) -> None:
     assert result.ret == ExitCode.INTERRUPTED
 
 
-def test_show_fixture_action_with_bytes(pytester: Pytester) -> None:
+def test_show_fixture_action_with_bytes(testdir):
     # Issue 7126, BytesWarning when using --setup-show with bytes parameter
-    test_file = pytester.makepyfile(
+    test_file = testdir.makepyfile(
         """
         import pytest
 
@@ -315,7 +309,7 @@ def test_show_fixture_action_with_bytes(pytester: Pytester) -> None:
             pass
         """
     )
-    result = pytester.run(
+    result = testdir.run(
         sys.executable, "-bb", "-m", "pytest", "--setup-show", str(test_file)
     )
     assert result.ret == 0

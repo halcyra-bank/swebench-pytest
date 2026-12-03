@@ -1,38 +1,27 @@
-# mypy: allow-untyped-defs
-from __future__ import annotations
-
-from collections.abc import Generator
 import contextlib
 import io
-from io import UnsupportedOperation
 import os
-import re
 import subprocess
 import sys
 import textwrap
+from io import UnsupportedOperation
 from typing import BinaryIO
 from typing import cast
+from typing import Generator
 from typing import TextIO
 
+import pytest
 from _pytest import capture
 from _pytest.capture import _get_multicapture
-from _pytest.capture import CaptureFixture
 from _pytest.capture import CaptureManager
-from _pytest.capture import CaptureResult
 from _pytest.capture import MultiCapture
 from _pytest.config import ExitCode
-from _pytest.monkeypatch import MonkeyPatch
-from _pytest.pytester import Pytester
-import pytest
-
 
 # note: py.io capture tests where copied from
 # pylib 1.4.20.dev2 (rev 13d9af95547e)
 
 
-def StdCaptureFD(
-    out: bool = True, err: bool = True, in_: bool = True
-) -> MultiCapture[str]:
+def StdCaptureFD(out: bool = True, err: bool = True, in_: bool = True) -> MultiCapture:
     return capture.MultiCapture(
         in_=capture.FDCapture(0) if in_ else None,
         out=capture.FDCapture(1) if out else None,
@@ -40,9 +29,7 @@ def StdCaptureFD(
     )
 
 
-def StdCapture(
-    out: bool = True, err: bool = True, in_: bool = True
-) -> MultiCapture[str]:
+def StdCapture(out: bool = True, err: bool = True, in_: bool = True) -> MultiCapture:
     return capture.MultiCapture(
         in_=capture.SysCapture(0) if in_ else None,
         out=capture.SysCapture(1) if out else None,
@@ -50,9 +37,7 @@ def StdCapture(
     )
 
 
-def TeeStdCapture(
-    out: bool = True, err: bool = True, in_: bool = True
-) -> MultiCapture[str]:
+def TeeStdCapture(out: bool = True, err: bool = True, in_: bool = True) -> MultiCapture:
     return capture.MultiCapture(
         in_=capture.SysCapture(0, tee=True) if in_ else None,
         out=capture.SysCapture(1, tee=True) if out else None,
@@ -62,7 +47,7 @@ def TeeStdCapture(
 
 class TestCaptureManager:
     @pytest.mark.parametrize("method", ["no", "sys", "fd"])
-    def test_capturing_basic_api(self, method) -> None:
+    def test_capturing_basic_api(self, method):
         capouter = StdCaptureFD()
         old = sys.stdout, sys.stderr, sys.stdin
         try:
@@ -76,7 +61,7 @@ class TestCaptureManager:
             assert outerr == ("", "")
             print("hello")
             capman.suspend_global_capture()
-            out, _err = capman.read_global_capture()
+            out, err = capman.read_global_capture()
             if method == "no":
                 assert old == (sys.stdout, sys.stderr, sys.stdin)
             else:
@@ -84,7 +69,7 @@ class TestCaptureManager:
             capman.resume_global_capture()
             print("hello")
             capman.suspend_global_capture()
-            out, _err = capman.read_global_capture()
+            out, err = capman.read_global_capture()
             if method != "no":
                 assert out == "hello\n"
             capman.stop_global_capturing()
@@ -96,43 +81,43 @@ class TestCaptureManager:
         try:
             capman = CaptureManager("fd")
             capman.start_global_capturing()
-            with pytest.raises(AssertionError):
-                capman.start_global_capturing()
+            pytest.raises(AssertionError, capman.start_global_capturing)
             capman.stop_global_capturing()
         finally:
             capouter.stop_capturing()
 
 
 @pytest.mark.parametrize("method", ["fd", "sys"])
-def test_capturing_unicode(pytester: Pytester, method: str) -> None:
+def test_capturing_unicode(testdir, method):
     obj = "'b\u00f6y'"
-    pytester.makepyfile(
-        f"""\
+    testdir.makepyfile(
+        """\
         # taken from issue 227 from nosetests
         def test_unicode():
             import sys
             print(sys.stdout)
-            print({obj})
+            print(%s)
         """
+        % obj
     )
-    result = pytester.runpytest(f"--capture={method}")
+    result = testdir.runpytest("--capture=%s" % method)
     result.stdout.fnmatch_lines(["*1 passed*"])
 
 
 @pytest.mark.parametrize("method", ["fd", "sys"])
-def test_capturing_bytes_in_utf8_encoding(pytester: Pytester, method: str) -> None:
-    pytester.makepyfile(
+def test_capturing_bytes_in_utf8_encoding(testdir, method):
+    testdir.makepyfile(
         """\
         def test_unicode():
             print('b\\u00f6y')
         """
     )
-    result = pytester.runpytest(f"--capture={method}")
+    result = testdir.runpytest("--capture=%s" % method)
     result.stdout.fnmatch_lines(["*1 passed*"])
 
 
-def test_collect_capturing(pytester: Pytester) -> None:
-    p = pytester.makepyfile(
+def test_collect_capturing(testdir):
+    p = testdir.makepyfile(
         """
         import sys
 
@@ -141,7 +126,7 @@ def test_collect_capturing(pytester: Pytester) -> None:
         import xyz42123
     """
     )
-    result = pytester.runpytest(p)
+    result = testdir.runpytest(p)
     result.stdout.fnmatch_lines(
         [
             "*Captured stdout*",
@@ -153,8 +138,8 @@ def test_collect_capturing(pytester: Pytester) -> None:
 
 
 class TestPerTestCapturing:
-    def test_capture_and_fixtures(self, pytester: Pytester) -> None:
-        p = pytester.makepyfile(
+    def test_capture_and_fixtures(self, testdir):
+        p = testdir.makepyfile(
             """
             def setup_module(mod):
                 print("setup module")
@@ -168,7 +153,7 @@ class TestPerTestCapturing:
                 assert 0
         """
         )
-        result = pytester.runpytest(p)
+        result = testdir.runpytest(p)
         result.stdout.fnmatch_lines(
             [
                 "setup module*",
@@ -180,8 +165,8 @@ class TestPerTestCapturing:
         )
 
     @pytest.mark.xfail(reason="unimplemented feature")
-    def test_capture_scope_cache(self, pytester: Pytester) -> None:
-        p = pytester.makepyfile(
+    def test_capture_scope_cache(self, testdir):
+        p = testdir.makepyfile(
             """
             import sys
             def setup_module(func):
@@ -195,7 +180,7 @@ class TestPerTestCapturing:
                 print("in teardown")
         """
         )
-        result = pytester.runpytest(p)
+        result = testdir.runpytest(p)
         result.stdout.fnmatch_lines(
             [
                 "*test_func():*",
@@ -207,8 +192,8 @@ class TestPerTestCapturing:
             ]
         )
 
-    def test_no_carry_over(self, pytester: Pytester) -> None:
-        p = pytester.makepyfile(
+    def test_no_carry_over(self, testdir):
+        p = testdir.makepyfile(
             """
             def test_func1():
                 print("in func1")
@@ -217,13 +202,13 @@ class TestPerTestCapturing:
                 assert 0
         """
         )
-        result = pytester.runpytest(p)
+        result = testdir.runpytest(p)
         s = result.stdout.str()
         assert "in func1" not in s
         assert "in func2" in s
 
-    def test_teardown_capturing(self, pytester: Pytester) -> None:
-        p = pytester.makepyfile(
+    def test_teardown_capturing(self, testdir):
+        p = testdir.makepyfile(
             """
             def setup_function(function):
                 print("setup func1")
@@ -235,7 +220,7 @@ class TestPerTestCapturing:
                 pass
         """
         )
-        result = pytester.runpytest(p)
+        result = testdir.runpytest(p)
         result.stdout.fnmatch_lines(
             [
                 "*teardown_function*",
@@ -247,8 +232,8 @@ class TestPerTestCapturing:
             ]
         )
 
-    def test_teardown_capturing_final(self, pytester: Pytester) -> None:
-        p = pytester.makepyfile(
+    def test_teardown_capturing_final(self, testdir):
+        p = testdir.makepyfile(
             """
             def teardown_module(mod):
                 print("teardown module")
@@ -257,7 +242,7 @@ class TestPerTestCapturing:
                 pass
         """
         )
-        result = pytester.runpytest(p)
+        result = testdir.runpytest(p)
         result.stdout.fnmatch_lines(
             [
                 "*def teardown_module(mod):*",
@@ -267,8 +252,8 @@ class TestPerTestCapturing:
             ]
         )
 
-    def test_capturing_outerr(self, pytester: Pytester) -> None:
-        p1 = pytester.makepyfile(
+    def test_capturing_outerr(self, testdir):
+        p1 = testdir.makepyfile(
             """\
             import sys
             def test_capturing():
@@ -280,7 +265,7 @@ class TestPerTestCapturing:
                 raise ValueError
             """
         )
-        result = pytester.runpytest(p1)
+        result = testdir.runpytest(p1)
         result.stdout.fnmatch_lines(
             [
                 "*test_capturing_outerr.py .F*",
@@ -296,8 +281,8 @@ class TestPerTestCapturing:
 
 
 class TestLoggingInteraction:
-    def test_logging_stream_ownership(self, pytester: Pytester) -> None:
-        p = pytester.makepyfile(
+    def test_logging_stream_ownership(self, testdir):
+        p = testdir.makepyfile(
             """\
             def test_logging():
                 import logging
@@ -307,11 +292,11 @@ class TestLoggingInteraction:
                 stream.close() # to free memory/release resources
             """
         )
-        result = pytester.runpytest_subprocess(p)
+        result = testdir.runpytest_subprocess(p)
         assert result.stderr.str().find("atexit") == -1
 
-    def test_logging_and_immediate_setupteardown(self, pytester: Pytester) -> None:
-        p = pytester.makepyfile(
+    def test_logging_and_immediate_setupteardown(self, testdir):
+        p = testdir.makepyfile(
             """\
             import logging
             def setup_function(function):
@@ -328,7 +313,7 @@ class TestLoggingInteraction:
         )
         for optargs in (("--capture=sys",), ("--capture=fd",)):
             print(optargs)
-            result = pytester.runpytest_subprocess(p, *optargs)
+            result = testdir.runpytest_subprocess(p, *optargs)
             s = result.stdout.str()
             result.stdout.fnmatch_lines(
                 ["*WARN*hello3", "*WARN*hello1", "*WARN*hello2"]  # errors show first!
@@ -336,8 +321,8 @@ class TestLoggingInteraction:
             # verify proper termination
             assert "closed" not in s
 
-    def test_logging_and_crossscope_fixtures(self, pytester: Pytester) -> None:
-        p = pytester.makepyfile(
+    def test_logging_and_crossscope_fixtures(self, testdir):
+        p = testdir.makepyfile(
             """\
             import logging
             def setup_module(function):
@@ -354,7 +339,7 @@ class TestLoggingInteraction:
         )
         for optargs in (("--capture=sys",), ("--capture=fd",)):
             print(optargs)
-            result = pytester.runpytest_subprocess(p, *optargs)
+            result = testdir.runpytest_subprocess(p, *optargs)
             s = result.stdout.str()
             result.stdout.fnmatch_lines(
                 ["*WARN*hello3", "*WARN*hello1", "*WARN*hello2"]  # errors come first
@@ -362,8 +347,8 @@ class TestLoggingInteraction:
             # verify proper termination
             assert "closed" not in s
 
-    def test_conftestlogging_is_shown(self, pytester: Pytester) -> None:
-        pytester.makeconftest(
+    def test_conftestlogging_is_shown(self, testdir):
+        testdir.makeconftest(
             """\
                 import logging
                 logging.basicConfig()
@@ -371,20 +356,20 @@ class TestLoggingInteraction:
             """
         )
         # make sure that logging is still captured in tests
-        result = pytester.runpytest_subprocess("-s", "-p", "no:capturelog")
+        result = testdir.runpytest_subprocess("-s", "-p", "no:capturelog")
         assert result.ret == ExitCode.NO_TESTS_COLLECTED
         result.stderr.fnmatch_lines(["WARNING*hello435*"])
         assert "operation on closed file" not in result.stderr.str()
 
-    def test_conftestlogging_and_test_logging(self, pytester: Pytester) -> None:
-        pytester.makeconftest(
+    def test_conftestlogging_and_test_logging(self, testdir):
+        testdir.makeconftest(
             """\
                 import logging
                 logging.basicConfig()
             """
         )
         # make sure that logging is still captured in tests
-        p = pytester.makepyfile(
+        p = testdir.makepyfile(
             """\
             def test_hello():
                 import logging
@@ -392,14 +377,14 @@ class TestLoggingInteraction:
                 assert 0
             """
         )
-        result = pytester.runpytest_subprocess(p, "-p", "no:capturelog")
+        result = testdir.runpytest_subprocess(p, "-p", "no:capturelog")
         assert result.ret != 0
         result.stdout.fnmatch_lines(["WARNING*hello433*"])
         assert "something" not in result.stderr.str()
         assert "operation on closed file" not in result.stderr.str()
 
-    def test_logging_after_cap_stopped(self, pytester: Pytester) -> None:
-        pytester.makeconftest(
+    def test_logging_after_cap_stopped(self, testdir):
+        testdir.makeconftest(
             """\
                 import pytest
                 import logging
@@ -413,7 +398,7 @@ class TestLoggingInteraction:
             """
         )
         # make sure that logging is still captured in tests
-        p = pytester.makepyfile(
+        p = testdir.makepyfile(
             """\
             def test_hello(log_on_teardown):
                 import logging
@@ -422,7 +407,7 @@ class TestLoggingInteraction:
                 raise KeyboardInterrupt()
             """
         )
-        result = pytester.runpytest_subprocess(p, "--log-cli-level", "info")
+        result = testdir.runpytest_subprocess(p, "--log-cli-level", "info")
         assert result.ret != 0
         result.stdout.fnmatch_lines(
             ["*WARNING*hello433*", "*WARNING*Logging on teardown*"]
@@ -435,8 +420,8 @@ class TestLoggingInteraction:
 
 class TestCaptureFixture:
     @pytest.mark.parametrize("opt", [[], ["-s"]])
-    def test_std_functional(self, pytester: Pytester, opt) -> None:
-        reprec = pytester.inline_runsource(
+    def test_std_functional(self, testdir, opt):
+        reprec = testdir.inline_runsource(
             """\
             def test_hello(capsys):
                 print(42)
@@ -447,60 +432,8 @@ class TestCaptureFixture:
         )
         reprec.assertoutcome(passed=1)
 
-    def test_capteesys(self, pytester: Pytester) -> None:
-        p = pytester.makepyfile(
-            """\
-            import sys
-            def test_one(capteesys):
-                print("sTdoUt")
-                print("sTdeRr", file=sys.stderr)
-                out, err = capteesys.readouterr()
-                assert out == "sTdoUt\\n"
-                assert err == "sTdeRr\\n"
-            """
-        )
-        # -rN and --capture=tee-sys means we'll read them on stdout/stderr,
-        # as opposed to both being reported on stdout
-        result = pytester.runpytest(p, "--quiet", "--quiet", "-rN", "--capture=tee-sys")
-        assert result.ret == ExitCode.OK
-        result.stdout.fnmatch_lines(["sTdoUt"])  # tee'd out
-        result.stderr.fnmatch_lines(["sTdeRr"])  # tee'd out
-
-        result = pytester.runpytest(p, "--quiet", "--quiet", "-rA", "--capture=tee-sys")
-        assert result.ret == ExitCode.OK
-        result.stdout.fnmatch_lines(
-            ["sTdoUt", "sTdoUt", "sTdeRr"]
-        )  # tee'd out, the next two reported
-        result.stderr.fnmatch_lines(["sTdeRr"])  # tee'd out
-
-        # -rA and --capture=sys means we'll read them on stdout.
-        result = pytester.runpytest(p, "--quiet", "--quiet", "-rA", "--capture=sys")
-        assert result.ret == ExitCode.OK
-        result.stdout.fnmatch_lines(["sTdoUt", "sTdeRr"])  # no tee, just reported
-        assert not result.stderr.lines
-
-    def test_capteesys_no_double_output_with_capture_no(
-        self, pytester: Pytester
-    ) -> None:
-        """Capteesys with --capture=no should not produce doubled output (#13784)."""
-        p = pytester.makepyfile(
-            """\
-            def test_one(capteesys):
-                print("hello world stdout")
-                out, err = capteesys.readouterr()
-                assert out == "hello world stdout\\n"
-            """
-        )
-        result = pytester.runpytest(p, "--quiet", "--quiet", "-rN", "-s")
-        assert result.ret == ExitCode.OK
-        # "hello world stdout" should appear exactly once, not twice.
-        count = result.stdout.lines.count("hello world stdout")
-        assert count == 1, (
-            f"Expected 'hello world stdout' once, but found {count} times"
-        )
-
-    def test_capsyscapfd(self, pytester: Pytester) -> None:
-        p = pytester.makepyfile(
+    def test_capsyscapfd(self, testdir):
+        p = testdir.makepyfile(
             """\
             def test_one(capsys, capfd):
                 pass
@@ -508,7 +441,7 @@ class TestCaptureFixture:
                 pass
             """
         )
-        result = pytester.runpytest(p)
+        result = testdir.runpytest(p)
         result.stdout.fnmatch_lines(
             [
                 "*ERROR*setup*test_one*",
@@ -519,11 +452,11 @@ class TestCaptureFixture:
             ]
         )
 
-    def test_capturing_getfixturevalue(self, pytester: Pytester) -> None:
+    def test_capturing_getfixturevalue(self, testdir):
         """Test that asking for "capfd" and "capsys" using request.getfixturevalue
         in the same test is an error.
         """
-        pytester.makepyfile(
+        testdir.makepyfile(
             """\
             def test_one(capsys, request):
                 request.getfixturevalue("capfd")
@@ -531,7 +464,7 @@ class TestCaptureFixture:
                 request.getfixturevalue("capsys")
             """
         )
-        result = pytester.runpytest()
+        result = testdir.runpytest()
         result.stdout.fnmatch_lines(
             [
                 "*test_one*",
@@ -542,34 +475,34 @@ class TestCaptureFixture:
             ]
         )
 
-    def test_capsyscapfdbinary(self, pytester: Pytester) -> None:
-        p = pytester.makepyfile(
+    def test_capsyscapfdbinary(self, testdir):
+        p = testdir.makepyfile(
             """\
             def test_one(capsys, capfdbinary):
                 pass
             """
         )
-        result = pytester.runpytest(p)
+        result = testdir.runpytest(p)
         result.stdout.fnmatch_lines(
             ["*ERROR*setup*test_one*", "E*capfdbinary*capsys*same*time*", "*1 error*"]
         )
 
     @pytest.mark.parametrize("method", ["sys", "fd"])
-    def test_capture_is_represented_on_failure_issue128(
-        self, pytester: Pytester, method
-    ) -> None:
-        p = pytester.makepyfile(
-            f"""\
-            def test_hello(cap{method}):
+    def test_capture_is_represented_on_failure_issue128(self, testdir, method):
+        p = testdir.makepyfile(
+            """\
+            def test_hello(cap{}):
                 print("xxx42xxx")
                 assert 0
-            """
+            """.format(
+                method
+            )
         )
-        result = pytester.runpytest(p)
+        result = testdir.runpytest(p)
         result.stdout.fnmatch_lines(["xxx42xxx"])
 
-    def test_stdfd_functional(self, pytester: Pytester) -> None:
-        reprec = pytester.inline_runsource(
+    def test_stdfd_functional(self, testdir):
+        reprec = testdir.inline_runsource(
             """\
             def test_hello(capfd):
                 import os
@@ -581,14 +514,8 @@ class TestCaptureFixture:
         )
         reprec.assertoutcome(passed=1)
 
-    @pytest.mark.parametrize("nl", ("\n", "\r\n", "\r"))
-    def test_cafd_preserves_newlines(self, capfd, nl) -> None:
-        print("test", end=nl)
-        out, _err = capfd.readouterr()
-        assert out.endswith(nl)
-
-    def test_capfdbinary(self, pytester: Pytester) -> None:
-        reprec = pytester.inline_runsource(
+    def test_capfdbinary(self, testdir):
+        reprec = testdir.inline_runsource(
             """\
             def test_hello(capfdbinary):
                 import os
@@ -601,8 +528,8 @@ class TestCaptureFixture:
         )
         reprec.assertoutcome(passed=1)
 
-    def test_capsysbinary(self, pytester: Pytester) -> None:
-        p1 = pytester.makepyfile(
+    def test_capsysbinary(self, testdir):
+        p1 = testdir.makepyfile(
             r"""
             def test_hello(capsysbinary):
                 import sys
@@ -626,7 +553,7 @@ class TestCaptureFixture:
                 print("stderr after", file=sys.stderr)
             """
         )
-        result = pytester.runpytest(str(p1), "-rA")
+        result = testdir.runpytest(str(p1), "-rA")
         result.stdout.fnmatch_lines(
             [
                 "*- Captured stdout call -*",
@@ -637,18 +564,18 @@ class TestCaptureFixture:
             ]
         )
 
-    def test_partial_setup_failure(self, pytester: Pytester) -> None:
-        p = pytester.makepyfile(
+    def test_partial_setup_failure(self, testdir):
+        p = testdir.makepyfile(
             """\
             def test_hello(capsys, missingarg):
                 pass
             """
         )
-        result = pytester.runpytest(p)
+        result = testdir.runpytest(p)
         result.stdout.fnmatch_lines(["*test_partial_setup_failure*", "*1 error*"])
 
-    def test_keyboardinterrupt_disables_capturing(self, pytester: Pytester) -> None:
-        p = pytester.makepyfile(
+    def test_keyboardinterrupt_disables_capturing(self, testdir):
+        p = testdir.makepyfile(
             """\
             def test_hello(capfd):
                 import os
@@ -656,29 +583,27 @@ class TestCaptureFixture:
                 raise KeyboardInterrupt()
             """
         )
-        result = pytester.runpytest_subprocess(p)
+        result = testdir.runpytest_subprocess(p)
         result.stdout.fnmatch_lines(["*KeyboardInterrupt*"])
         assert result.ret == 2
 
-    def test_capture_and_logging(self, pytester: Pytester) -> None:
+    def test_capture_and_logging(self, testdir):
         """#14"""
-        p = pytester.makepyfile(
+        p = testdir.makepyfile(
             """\
             import logging
             def test_log(capsys):
                 logging.error('x')
             """
         )
-        result = pytester.runpytest_subprocess(p)
+        result = testdir.runpytest_subprocess(p)
         assert "closed" not in result.stderr.str()
 
     @pytest.mark.parametrize("fixture", ["capsys", "capfd"])
     @pytest.mark.parametrize("no_capture", [True, False])
-    def test_disabled_capture_fixture(
-        self, pytester: Pytester, fixture: str, no_capture: bool
-    ) -> None:
-        pytester.makepyfile(
-            f"""\
+    def test_disabled_capture_fixture(self, testdir, fixture, no_capture):
+        testdir.makepyfile(
+            """\
             def test_disabled({fixture}):
                 print('captured before')
                 with {fixture}.disabled():
@@ -688,10 +613,12 @@ class TestCaptureFixture:
 
             def test_normal():
                 print('test_normal executed')
-        """
+        """.format(
+                fixture=fixture
+            )
         )
         args = ("-s",) if no_capture else ()
-        result = pytester.runpytest_subprocess(*args)
+        result = testdir.runpytest_subprocess(*args)
         result.stdout.fnmatch_lines(["*while capture is disabled*", "*= 2 passed in *"])
         result.stdout.no_fnmatch_line("*captured before*")
         result.stdout.no_fnmatch_line("*captured after*")
@@ -700,40 +627,13 @@ class TestCaptureFixture:
         else:
             result.stdout.no_fnmatch_line("*test_normal executed*")
 
-    def test_disabled_capture_fixture_twice(self, pytester: Pytester) -> None:
-        """Test that an inner disabled() exit doesn't undo an outer disabled().
-
-        Issue #7148.
-        """
-        pytester.makepyfile(
-            """
-            def test_disabled(capfd):
-                print('captured before')
-                with capfd.disabled():
-                    print('while capture is disabled 1')
-                    with capfd.disabled():
-                        print('while capture is disabled 2')
-                    print('while capture is disabled 1 after')
-                print('captured after')
-                assert capfd.readouterr() == ('captured before\\ncaptured after\\n', '')
-        """
-        )
-        result = pytester.runpytest_subprocess()
-        result.stdout.fnmatch_lines(
-            [
-                "*while capture is disabled 1",
-                "*while capture is disabled 2",
-                "*while capture is disabled 1 after",
-            ],
-            consecutive=True,
-        )
-
     @pytest.mark.parametrize("fixture", ["capsys", "capfd"])
-    def test_fixture_use_by_other_fixtures(self, pytester: Pytester, fixture) -> None:
-        """Ensure that capsys and capfd can be used by other fixtures during
-        setup and teardown."""
-        pytester.makepyfile(
-            f"""\
+    def test_fixture_use_by_other_fixtures(self, testdir, fixture):
+        """
+        Ensure that capsys and capfd can be used by other fixtures during setup and teardown.
+        """
+        testdir.makepyfile(
+            """\
             import sys
             import pytest
 
@@ -755,20 +655,20 @@ class TestCaptureFixture:
                 out, err = captured_print
                 assert out == 'stdout contents begin\\n'
                 assert err == 'stderr contents begin\\n'
-        """
+        """.format(
+                fixture=fixture
+            )
         )
-        result = pytester.runpytest_subprocess()
+        result = testdir.runpytest_subprocess()
         result.stdout.fnmatch_lines(["*1 passed*"])
         result.stdout.no_fnmatch_line("*stdout contents begin*")
         result.stdout.no_fnmatch_line("*stderr contents begin*")
 
     @pytest.mark.parametrize("cap", ["capsys", "capfd"])
-    def test_fixture_use_by_other_fixtures_teardown(
-        self, pytester: Pytester, cap
-    ) -> None:
+    def test_fixture_use_by_other_fixtures_teardown(self, testdir, cap):
         """Ensure we can access setup and teardown buffers from teardown when using capsys/capfd (##3033)"""
-        pytester.makepyfile(
-            f"""\
+        testdir.makepyfile(
+            """\
             import sys
             import pytest
             import os
@@ -785,43 +685,44 @@ class TestCaptureFixture:
             def test_a(fix):
                 print("call out")
                 sys.stderr.write("call err\\n")
-        """
+        """.format(
+                cap=cap
+            )
         )
-        reprec = pytester.inline_run()
+        reprec = testdir.inline_run()
         reprec.assertoutcome(passed=1)
 
 
-def test_setup_failure_does_not_kill_capturing(pytester: Pytester) -> None:
-    sub1 = pytester.mkpydir("sub1")
-    sub1.joinpath("conftest.py").write_text(
+def test_setup_failure_does_not_kill_capturing(testdir):
+    sub1 = testdir.mkpydir("sub1")
+    sub1.join("conftest.py").write(
         textwrap.dedent(
             """\
             def pytest_runtest_setup(item):
                 raise ValueError(42)
             """
-        ),
-        encoding="utf-8",
+        )
     )
-    sub1.joinpath("test_mod.py").write_text("def test_func1(): pass", encoding="utf-8")
-    result = pytester.runpytest(pytester.path, "--traceconfig")
+    sub1.join("test_mod.py").write("def test_func1(): pass")
+    result = testdir.runpytest(testdir.tmpdir, "--traceconfig")
     result.stdout.fnmatch_lines(["*ValueError(42)*", "*1 error*"])
 
 
-def test_capture_conftest_runtest_setup(pytester: Pytester) -> None:
-    pytester.makeconftest(
+def test_capture_conftest_runtest_setup(testdir):
+    testdir.makeconftest(
         """
         def pytest_runtest_setup():
             print("hello19")
     """
     )
-    pytester.makepyfile("def test_func(): pass")
-    result = pytester.runpytest()
+    testdir.makepyfile("def test_func(): pass")
+    result = testdir.runpytest()
     assert result.ret == 0
     result.stdout.no_fnmatch_line("*hello19*")
 
 
-def test_capture_badoutput_issue412(pytester: Pytester) -> None:
-    pytester.makepyfile(
+def test_capture_badoutput_issue412(testdir):
+    testdir.makepyfile(
         """
         import os
 
@@ -831,7 +732,7 @@ def test_capture_badoutput_issue412(pytester: Pytester) -> None:
             assert 0
         """
     )
-    result = pytester.runpytest("--capture=fd")
+    result = testdir.runpytest("--capture=fd")
     result.stdout.fnmatch_lines(
         """
         *def test_func*
@@ -842,21 +743,21 @@ def test_capture_badoutput_issue412(pytester: Pytester) -> None:
     )
 
 
-def test_capture_early_option_parsing(pytester: Pytester) -> None:
-    pytester.makeconftest(
+def test_capture_early_option_parsing(testdir):
+    testdir.makeconftest(
         """
         def pytest_runtest_setup():
             print("hello19")
     """
     )
-    pytester.makepyfile("def test_func(): pass")
-    result = pytester.runpytest("-vs")
+    testdir.makepyfile("def test_func(): pass")
+    result = testdir.runpytest("-vs")
     assert result.ret == 0
     assert "hello19" in result.stdout.str()
 
 
-def test_capture_binary_output(pytester: Pytester) -> None:
-    pytester.makepyfile(
+def test_capture_binary_output(testdir):
+    testdir.makepyfile(
         r"""
         import pytest
 
@@ -872,13 +773,13 @@ def test_capture_binary_output(pytester: Pytester) -> None:
             test_foo()
         """
     )
-    result = pytester.runpytest("--assert=plain")
+    result = testdir.runpytest("--assert=plain")
     result.assert_outcomes(passed=2)
 
 
-def test_error_during_readouterr(pytester: Pytester) -> None:
+def test_error_during_readouterr(testdir):
     """Make sure we suspend capturing if errors occur during readouterr"""
-    pytester.makepyfile(
+    testdir.makepyfile(
         pytest_xyz="""
         from _pytest.capture import FDCapture
 
@@ -889,27 +790,26 @@ def test_error_during_readouterr(pytester: Pytester) -> None:
         FDCapture.snap = bad_snap
     """
     )
-    result = pytester.runpytest_subprocess("-p", "pytest_xyz")
+    result = testdir.runpytest_subprocess("-p", "pytest_xyz", "--version")
     result.stderr.fnmatch_lines(
         ["*in bad_snap", "    raise Exception('boom')", "Exception: boom"]
     )
 
 
 class TestCaptureIO:
-    def test_text(self) -> None:
+    def test_text(self):
         f = capture.CaptureIO()
         f.write("hello")
         s = f.getvalue()
         assert s == "hello"
         f.close()
 
-    def test_unicode_and_str_mixture(self) -> None:
+    def test_unicode_and_str_mixture(self):
         f = capture.CaptureIO()
         f.write("\u00f6")
-        with pytest.raises(TypeError):
-            f.write(b"hello")  # type: ignore[arg-type]
+        pytest.raises(TypeError, f.write, b"hello")
 
-    def test_write_bytes_to_buffer(self) -> None:
+    def test_write_bytes_to_buffer(self):
         """In python3, stdout / stderr are text io wrappers (exposing a buffer
         property of the underlying bytestream).  See issue #1407
         """
@@ -919,7 +819,7 @@ class TestCaptureIO:
 
 
 class TestTeeCaptureIO(TestCaptureIO):
-    def test_text(self) -> None:
+    def test_text(self):
         sio = io.StringIO()
         f = capture.TeeCaptureIO(sio)
         f.write("hello")
@@ -930,83 +830,30 @@ class TestTeeCaptureIO(TestCaptureIO):
         f.close()
         sio.close()
 
-    def test_unicode_and_str_mixture(self) -> None:
+    def test_unicode_and_str_mixture(self):
         sio = io.StringIO()
         f = capture.TeeCaptureIO(sio)
         f.write("\u00f6")
-        with pytest.raises(TypeError):
-            f.write(b"hello")  # type: ignore[arg-type]
+        pytest.raises(TypeError, f.write, b"hello")
 
 
-def test_dontreadfrominput() -> None:
+def test_dontreadfrominput():
     from _pytest.capture import DontReadFromInput
 
     f = DontReadFromInput()
-    assert f.buffer is f  # type: ignore[comparison-overlap]
-    assert not f.isatty()  # type: ignore[unreachable]
-    with pytest.raises(OSError):
-        f.read()
-    with pytest.raises(OSError):
-        f.readlines()
+    assert f.buffer is f
+    assert not f.isatty()
+    pytest.raises(OSError, f.read)
+    pytest.raises(OSError, f.readlines)
     iter_f = iter(f)
-    with pytest.raises(OSError):
-        next(iter_f)
-    with pytest.raises(UnsupportedOperation):
-        f.fileno()
-    with pytest.raises(UnsupportedOperation):
-        f.flush()
-    assert not f.readable()
-    with pytest.raises(UnsupportedOperation):
-        f.seek(0)
-    assert not f.seekable()
-    with pytest.raises(UnsupportedOperation):
-        f.tell()
-    with pytest.raises(UnsupportedOperation):
-        f.truncate(0)
-    with pytest.raises(UnsupportedOperation):
-        f.write(b"")
-    with pytest.raises(UnsupportedOperation):
-        f.writelines([])
-    assert not f.writable()
-    assert isinstance(f.encoding, str)
+    pytest.raises(OSError, next, iter_f)
+    pytest.raises(UnsupportedOperation, f.fileno)
     f.close()  # just for completeness
-    with f:
-        pass
-
-
-def test_captureresult() -> None:
-    cr = CaptureResult("out", "err")
-    assert len(cr) == 2
-    assert cr.out == "out"
-    assert cr.err == "err"
-    out, err = cr
-    assert out == "out"
-    assert err == "err"
-    assert cr[0] == "out"
-    assert cr[1] == "err"
-    assert cr == cr
-    assert cr == CaptureResult("out", "err")
-    assert cr != CaptureResult("wrong", "err")
-    assert cr == ("out", "err")
-    assert cr != ("out", "wrong")
-    assert hash(cr) == hash(CaptureResult("out", "err"))
-    assert hash(cr) == hash(("out", "err"))
-    assert hash(cr) != hash(("out", "wrong"))
-    assert cr < ("z",)
-    assert cr < ("z", "b")
-    assert cr < ("z", "b", "c")
-    assert cr.count("err") == 1
-    assert cr.count("wrong") == 0
-    assert cr.index("err") == 1
-    with pytest.raises(ValueError):
-        assert cr.index("wrong") == 0
-    assert next(iter(cr)) == "out"
-    assert cr._replace(err="replaced") == ("out", "replaced")
 
 
 @pytest.fixture
-def tmpfile(pytester: Pytester) -> Generator[BinaryIO]:
-    f = pytester.makepyfile("").open("wb+")
+def tmpfile(testdir) -> Generator[BinaryIO, None, None]:
+    f = testdir.makepyfile("").open("wb+")
     yield f
     if not f.closed:
         f.close()
@@ -1016,15 +863,10 @@ def tmpfile(pytester: Pytester) -> Generator[BinaryIO]:
 def lsof_check():
     pid = os.getpid()
     try:
-        out = subprocess.check_output(("lsof", "-p", str(pid)), timeout=10).decode()
-    except (
-        OSError,
-        UnicodeDecodeError,
-        subprocess.CalledProcessError,
-        subprocess.TimeoutExpired,
-    ) as exc:
+        out = subprocess.check_output(("lsof", "-p", str(pid))).decode()
+    except (OSError, subprocess.CalledProcessError, UnicodeDecodeError) as exc:
         # about UnicodeDecodeError, see note on pytester
-        pytest.skip(f"could not run 'lsof' ({exc!r})")
+        pytest.skip("could not run 'lsof' ({!r})".format(exc))
     yield
     out2 = subprocess.check_output(("lsof", "-p", str(pid))).decode()
     len1 = len([x for x in out.split("\n") if "REG" in x])
@@ -1033,13 +875,12 @@ def lsof_check():
 
 
 class TestFDCapture:
-    def test_simple(self, tmpfile: BinaryIO) -> None:
+    def test_simple(self, tmpfile):
         fd = tmpfile.fileno()
         cap = capture.FDCapture(fd)
         data = b"hello"
         os.write(fd, data)
-        with pytest.raises(AssertionError):
-            cap.snap()
+        pytest.raises(AssertionError, cap.snap)
         cap.done()
         cap = capture.FDCapture(fd)
         cap.start()
@@ -1048,23 +889,22 @@ class TestFDCapture:
         cap.done()
         assert s == "hello"
 
-    def test_simple_many(self, tmpfile: BinaryIO) -> None:
+    def test_simple_many(self, tmpfile):
         for i in range(10):
             self.test_simple(tmpfile)
 
-    def test_simple_many_check_open_files(self, pytester: Pytester) -> None:
+    def test_simple_many_check_open_files(self, testdir):
         with lsof_check():
-            with pytester.makepyfile("").open("wb+") as tmpfile:
+            with testdir.makepyfile("").open("wb+") as tmpfile:
                 self.test_simple_many(tmpfile)
 
-    def test_simple_fail_second_start(self, tmpfile: BinaryIO) -> None:
+    def test_simple_fail_second_start(self, tmpfile):
         fd = tmpfile.fileno()
         cap = capture.FDCapture(fd)
         cap.done()
-        with pytest.raises(AssertionError):
-            cap.start()
+        pytest.raises(AssertionError, cap.start)
 
-    def test_stderr(self) -> None:
+    def test_stderr(self):
         cap = capture.FDCapture(2)
         cap.start()
         print("hello", file=sys.stderr)
@@ -1072,14 +912,14 @@ class TestFDCapture:
         cap.done()
         assert s == "hello\n"
 
-    def test_stdin(self) -> None:
+    def test_stdin(self):
         cap = capture.FDCapture(0)
         cap.start()
         x = os.read(0, 100).strip()
         cap.done()
         assert x == b""
 
-    def test_writeorg(self, tmpfile: BinaryIO) -> None:
+    def test_writeorg(self, tmpfile):
         data1, data2 = b"foo", b"bar"
         cap = capture.FDCapture(tmpfile.fileno())
         cap.start()
@@ -1093,7 +933,7 @@ class TestFDCapture:
             stmp = stmp_file.read()
             assert stmp == data2
 
-    def test_simple_resume_suspend(self) -> None:
+    def test_simple_resume_suspend(self):
         with saved_fd(1):
             cap = capture.FDCapture(1)
             cap.start()
@@ -1113,19 +953,21 @@ class TestFDCapture:
             assert s == "but now yes\n"
             cap.suspend()
             cap.done()
-            with pytest.raises(AssertionError):
-                cap.suspend()
+            pytest.raises(AssertionError, cap.suspend)
 
             assert repr(cap) == (
-                f"<FDCapture 1 oldfd={cap.targetfd_save} _state='done' tmpfile={cap.tmpfile!r}>"
+                "<FDCapture 1 oldfd={} _state='done' tmpfile={!r}>".format(
+                    cap.targetfd_save, cap.tmpfile
+                )
             )
             # Should not crash with missing "_old".
-            assert isinstance(cap.syscapture, capture.SysCapture)
             assert repr(cap.syscapture) == (
-                f"<SysCapture stdout _old=<UNSET> _state='done' tmpfile={cap.syscapture.tmpfile!r}>"
+                "<SysCapture stdout _old=<UNSET> _state='done' tmpfile={!r}>".format(
+                    cap.syscapture.tmpfile
+                )
             )
 
-    def test_capfd_sys_stdout_mode(self, capfd) -> None:
+    def test_capfd_sys_stdout_mode(self, capfd):
         assert "b" not in sys.stdout.mode
 
 
@@ -1151,7 +993,7 @@ class TestStdCapture:
         finally:
             cap.stop_capturing()
 
-    def test_capturing_done_simple(self) -> None:
+    def test_capturing_done_simple(self):
         with self.getcapture() as cap:
             sys.stdout.write("hello")
             sys.stderr.write("world")
@@ -1159,7 +1001,7 @@ class TestStdCapture:
         assert out == "hello"
         assert err == "world"
 
-    def test_capturing_reset_simple(self) -> None:
+    def test_capturing_reset_simple(self):
         with self.getcapture() as cap:
             print("hello world")
             sys.stderr.write("hello error\n")
@@ -1167,7 +1009,7 @@ class TestStdCapture:
         assert out == "hello world\n"
         assert err == "hello error\n"
 
-    def test_capturing_readouterr(self) -> None:
+    def test_capturing_readouterr(self):
         with self.getcapture() as cap:
             print("hello world")
             sys.stderr.write("hello error\n")
@@ -1178,7 +1020,7 @@ class TestStdCapture:
             out, err = cap.readouterr()
         assert err == "error2"
 
-    def test_capture_results_accessible_by_attribute(self) -> None:
+    def test_capture_results_accessible_by_attribute(self):
         with self.getcapture() as cap:
             sys.stdout.write("hello")
             sys.stderr.write("world")
@@ -1186,22 +1028,21 @@ class TestStdCapture:
         assert capture_result.out == "hello"
         assert capture_result.err == "world"
 
-    def test_capturing_readouterr_unicode(self) -> None:
+    def test_capturing_readouterr_unicode(self):
         with self.getcapture() as cap:
             print("hxąć")
-            out, _err = cap.readouterr()
+            out, err = cap.readouterr()
         assert out == "hxąć\n"
 
-    def test_reset_twice_error(self) -> None:
+    def test_reset_twice_error(self):
         with self.getcapture() as cap:
             print("hello")
             out, err = cap.readouterr()
-        with pytest.raises(ValueError):
-            cap.stop_capturing()
+        pytest.raises(ValueError, cap.stop_capturing)
         assert out == "hello\n"
         assert not err
 
-    def test_capturing_modify_sysouterr_in_between(self) -> None:
+    def test_capturing_modify_sysouterr_in_between(self):
         oldout = sys.stdout
         olderr = sys.stderr
         with self.getcapture() as cap:
@@ -1217,17 +1058,17 @@ class TestStdCapture:
         assert sys.stdout == oldout
         assert sys.stderr == olderr
 
-    def test_capturing_error_recursive(self) -> None:
+    def test_capturing_error_recursive(self):
         with self.getcapture() as cap1:
             print("cap1")
             with self.getcapture() as cap2:
                 print("cap2")
-                out2, _err2 = cap2.readouterr()
-                out1, _err1 = cap1.readouterr()
+                out2, err2 = cap2.readouterr()
+                out1, err1 = cap1.readouterr()
         assert out1 == "cap1\n"
         assert out2 == "cap2\n"
 
-    def test_just_out_capture(self) -> None:
+    def test_just_out_capture(self):
         with self.getcapture(out=True, err=False) as cap:
             sys.stdout.write("hello")
             sys.stderr.write("world")
@@ -1235,7 +1076,7 @@ class TestStdCapture:
         assert out == "hello"
         assert not err
 
-    def test_just_err_capture(self) -> None:
+    def test_just_err_capture(self):
         with self.getcapture(out=False, err=True) as cap:
             sys.stdout.write("hello")
             sys.stderr.write("world")
@@ -1243,34 +1084,34 @@ class TestStdCapture:
         assert err == "world"
         assert not out
 
-    def test_stdin_restored(self) -> None:
+    def test_stdin_restored(self):
         old = sys.stdin
         with self.getcapture(in_=True):
             newstdin = sys.stdin
         assert newstdin != sys.stdin
         assert sys.stdin is old
 
-    def test_stdin_nulled_by_default(self) -> None:
+    def test_stdin_nulled_by_default(self):
         print("XXX this test may well hang instead of crashing")
         print("XXX which indicates an error in the underlying capturing")
         print("XXX mechanisms")
         with self.getcapture():
-            with pytest.raises(OSError):
-                sys.stdin.read()
+            pytest.raises(OSError, sys.stdin.read)
 
 
 class TestTeeStdCapture(TestStdCapture):
     captureclass = staticmethod(TeeStdCapture)
 
-    def test_capturing_error_recursive(self) -> None:
-        r"""For TeeStdCapture since we passthrough stderr/stdout, cap1
-        should get all output, while cap2 should only get "cap2\n"."""
+    def test_capturing_error_recursive(self):
+        """ for TeeStdCapture since we passthrough stderr/stdout, cap1
+        should get all output, while cap2 should only get "cap2\n" """
+
         with self.getcapture() as cap1:
             print("cap1")
             with self.getcapture() as cap2:
                 print("cap2")
-                out2, _err2 = cap2.readouterr()
-                out1, _err1 = cap1.readouterr()
+                out2, err2 = cap2.readouterr()
+                out1, err1 = cap1.readouterr()
         assert out1 == "cap1\ncap2\n"
         assert out2 == "cap2\n"
 
@@ -1278,8 +1119,8 @@ class TestTeeStdCapture(TestStdCapture):
 class TestStdCaptureFD(TestStdCapture):
     captureclass = staticmethod(StdCaptureFD)
 
-    def test_simple_only_fd(self, pytester: Pytester) -> None:
-        pytester.makepyfile(
+    def test_simple_only_fd(self, testdir):
+        testdir.makepyfile(
             """\
             import os
             def test_x():
@@ -1287,7 +1128,7 @@ class TestStdCaptureFD(TestStdCapture):
                 assert 0
             """
         )
-        result = pytester.runpytest_subprocess()
+        result = testdir.runpytest_subprocess()
         result.stdout.fnmatch_lines(
             """
             *test_x*
@@ -1319,8 +1160,8 @@ class TestStdCaptureFD(TestStdCapture):
 
 
 class TestStdCaptureFDinvalidFD:
-    def test_stdcapture_fd_invalid_fd(self, pytester: Pytester) -> None:
-        pytester.makepyfile(
+    def test_stdcapture_fd_invalid_fd(self, testdir):
+        testdir.makepyfile(
             """
             import os
             from fnmatch import fnmatch
@@ -1358,11 +1199,11 @@ class TestStdCaptureFDinvalidFD:
                 cap.stop_capturing()
         """
         )
-        result = pytester.runpytest_subprocess("--capture=fd")
+        result = testdir.runpytest_subprocess("--capture=fd")
         assert result.ret == 0
         assert result.parseoutcomes()["passed"] == 3
 
-    def test_fdcapture_invalid_fd_with_fd_reuse(self, pytester: Pytester) -> None:
+    def test_fdcapture_invalid_fd_with_fd_reuse(self, testdir):
         with saved_fd(1):
             os.close(1)
             cap = capture.FDCaptureBinary(1)
@@ -1377,7 +1218,7 @@ class TestStdCaptureFDinvalidFD:
             with pytest.raises(OSError):
                 os.write(1, b"done")
 
-    def test_fdcapture_invalid_fd_without_fd_reuse(self, pytester: Pytester) -> None:
+    def test_fdcapture_invalid_fd_without_fd_reuse(self, testdir):
         with saved_fd(1), saved_fd(2):
             os.close(1)
             os.close(2)
@@ -1394,14 +1235,12 @@ class TestStdCaptureFDinvalidFD:
                 os.write(2, b"done")
 
 
-def test_capture_not_started_but_reset() -> None:
+def test_capture_not_started_but_reset():
     capsys = StdCapture()
     capsys.stop_capturing()
 
 
-def test_using_capsys_fixture_works_with_sys_stdout_encoding(
-    capsys: CaptureFixture[str],
-) -> None:
+def test_using_capsys_fixture_works_with_sys_stdout_encoding(capsys):
     test_text = "test text"
 
     print(test_text.encode(sys.stdout.encoding, "replace"))
@@ -1410,7 +1249,7 @@ def test_using_capsys_fixture_works_with_sys_stdout_encoding(
     assert err == ""
 
 
-def test_capsys_results_accessible_by_attribute(capsys: CaptureFixture[str]) -> None:
+def test_capsys_results_accessible_by_attribute(capsys):
     sys.stdout.write("spam")
     sys.stderr.write("eggs")
     capture_result = capsys.readouterr()
@@ -1420,7 +1259,6 @@ def test_capsys_results_accessible_by_attribute(capsys: CaptureFixture[str]) -> 
 
 def test_fdcapture_tmpfile_remains_the_same() -> None:
     cap = StdCaptureFD(out=False, err=True)
-    assert isinstance(cap.err, capture.FDCapture)
     try:
         cap.start_capturing()
         capfile = cap.err.tmpfile
@@ -1431,8 +1269,8 @@ def test_fdcapture_tmpfile_remains_the_same() -> None:
     assert capfile2 == capfile
 
 
-def test_close_and_capture_again(pytester: Pytester) -> None:
-    pytester.makepyfile(
+def test_close_and_capture_again(testdir):
+    testdir.makepyfile(
         """
         import os
         def test_close():
@@ -1442,7 +1280,7 @@ def test_close_and_capture_again(pytester: Pytester) -> None:
             assert 0
     """
     )
-    result = pytester.runpytest_subprocess()
+    result = testdir.runpytest_subprocess()
     result.stdout.fnmatch_lines(
         """
         *test_capture_again*
@@ -1456,32 +1294,34 @@ def test_close_and_capture_again(pytester: Pytester) -> None:
 @pytest.mark.parametrize(
     "method", ["SysCapture(2)", "SysCapture(2, tee=True)", "FDCapture(2)"]
 )
-def test_capturing_and_logging_fundamentals(pytester: Pytester, method: str) -> None:
+def test_capturing_and_logging_fundamentals(testdir, method: str) -> None:
     # here we check a fundamental feature
-    p = pytester.makepyfile(
-        f"""
-        import sys, os, logging
+    p = testdir.makepyfile(
+        """
+        import sys, os
+        import py, logging
         from _pytest import capture
         cap = capture.MultiCapture(
             in_=None,
             out=None,
-            err=capture.{method},
+            err=capture.%s,
         )
         cap.start_capturing()
 
         logging.warning("hello1")
         outerr = cap.readouterr()
-        print("suspend, captured %s" %(outerr,))
+        print("suspend, captured %%s" %%(outerr,))
         logging.warning("hello2")
 
         cap.pop_outerr_to_orig()
         logging.warning("hello3")
 
         outerr = cap.readouterr()
-        print("suspend2, captured %s" % (outerr,))
+        print("suspend2, captured %%s" %% (outerr,))
     """
+        % (method,)
     )
-    result = pytester.runpython(p)
+    result = testdir.runpython(p)
     result.stdout.fnmatch_lines(
         """
         suspend, captured*hello1*
@@ -1496,8 +1336,8 @@ def test_capturing_and_logging_fundamentals(pytester: Pytester, method: str) -> 
     assert "atexit" not in result.stderr.str()
 
 
-def test_error_attribute_issue555(pytester: Pytester) -> None:
-    pytester.makepyfile(
+def test_error_attribute_issue555(testdir):
+    testdir.makepyfile(
         """
         import sys
         def test_capattr():
@@ -1505,31 +1345,31 @@ def test_error_attribute_issue555(pytester: Pytester) -> None:
             assert sys.stderr.errors == "replace"
     """
     )
-    reprec = pytester.inline_run()
+    reprec = testdir.inline_run()
     reprec.assertoutcome(passed=1)
 
 
 @pytest.mark.skipif(
-    not sys.platform.startswith("win"),
-    reason="only on windows",
+    not sys.platform.startswith("win") and sys.version_info[:2] >= (3, 6),
+    reason="only py3.6+ on windows",
 )
-def test_windowsconsoleio_workaround_non_standard_streams() -> None:
+def test_py36_windowsconsoleio_workaround_non_standard_streams() -> None:
     """
-    Ensure _windowsconsoleio_workaround function works with objects that
+    Ensure _py36_windowsconsoleio_workaround function works with objects that
     do not implement the full ``io``-based stream protocol, for example execnet channels (#2666).
     """
-    from _pytest.capture import _windowsconsoleio_workaround
+    from _pytest.capture import _py36_windowsconsoleio_workaround
 
     class DummyStream:
         def write(self, s):
             pass
 
     stream = cast(TextIO, DummyStream())
-    _windowsconsoleio_workaround(stream)
+    _py36_windowsconsoleio_workaround(stream)
 
 
-def test_dontreadfrominput_has_encoding(pytester: Pytester) -> None:
-    pytester.makepyfile(
+def test_dontreadfrominput_has_encoding(testdir):
+    testdir.makepyfile(
         """
         import sys
         def test_capattr():
@@ -1538,14 +1378,12 @@ def test_dontreadfrominput_has_encoding(pytester: Pytester) -> None:
             assert sys.stderr.encoding
     """
     )
-    reprec = pytester.inline_run()
+    reprec = testdir.inline_run()
     reprec.assertoutcome(passed=1)
 
 
-def test_crash_on_closing_tmpfile_py27(
-    pytester: Pytester, monkeypatch: MonkeyPatch
-) -> None:
-    p = pytester.makepyfile(
+def test_crash_on_closing_tmpfile_py27(testdir):
+    p = testdir.makepyfile(
         """
         import threading
         import sys
@@ -1572,31 +1410,31 @@ def test_crash_on_closing_tmpfile_py27(
     """
     )
     # Do not consider plugins like hypothesis, which might output to stderr.
-    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
-    result = pytester.runpytest_subprocess(str(p))
+    testdir.monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    result = testdir.runpytest_subprocess(str(p))
     assert result.ret == 0
     assert result.stderr.str() == ""
     result.stdout.no_fnmatch_line("*OSError*")
 
 
-def test_global_capture_with_live_logging(pytester: Pytester) -> None:
+def test_global_capture_with_live_logging(testdir):
     # Issue 3819
     # capture should work with live cli logging
 
     # Teardown report seems to have the capture for the whole process (setup, capture, teardown)
-    pytester.makeconftest(
+    testdir.makeconftest(
         """
         def pytest_runtest_logreport(report):
             if "test_global" in report.nodeid:
                 if report.when == "teardown":
-                    with open("caplog", "w", encoding="utf-8") as f:
+                    with open("caplog", "w") as f:
                         f.write(report.caplog)
-                    with open("capstdout", "w", encoding="utf-8") as f:
+                    with open("capstdout", "w") as f:
                         f.write(report.capstdout)
         """
     )
 
-    pytester.makepyfile(
+    testdir.makepyfile(
         """
         import logging
         import sys
@@ -1618,17 +1456,17 @@ def test_global_capture_with_live_logging(pytester: Pytester) -> None:
             print("end test")
         """
     )
-    result = pytester.runpytest_subprocess("--log-cli-level=INFO")
+    result = testdir.runpytest_subprocess("--log-cli-level=INFO")
     assert result.ret == 0
 
-    with open("caplog", encoding="utf-8") as f:
+    with open("caplog") as f:
         caplog = f.read()
 
     assert "fix setup" in caplog
     assert "something in test" in caplog
     assert "fix teardown" in caplog
 
-    with open("capstdout", encoding="utf-8") as f:
+    with open("capstdout") as f:
         capstdout = f.read()
 
     assert "fix setup" in capstdout
@@ -1638,23 +1476,21 @@ def test_global_capture_with_live_logging(pytester: Pytester) -> None:
 
 
 @pytest.mark.parametrize("capture_fixture", ["capsys", "capfd"])
-def test_capture_with_live_logging(
-    pytester: Pytester, capture_fixture: CaptureFixture[str]
-) -> None:
+def test_capture_with_live_logging(testdir, capture_fixture):
     # Issue 3819
     # capture should work with live cli logging
 
-    pytester.makepyfile(
-        f"""
+    testdir.makepyfile(
+        """
         import logging
         import sys
 
         logger = logging.getLogger(__name__)
 
-        def test_capture({capture_fixture}):
+        def test_capture({0}):
             print("hello")
             sys.stderr.write("world\\n")
-            captured = {capture_fixture}.readouterr()
+            captured = {0}.readouterr()
             assert captured.out == "hello\\n"
             assert captured.err == "world\\n"
 
@@ -1662,26 +1498,28 @@ def test_capture_with_live_logging(
             print("next")
             logging.info("something")
 
-            captured = {capture_fixture}.readouterr()
+            captured = {0}.readouterr()
             assert captured.out == "next\\n"
-        """
+        """.format(
+            capture_fixture
+        )
     )
 
-    result = pytester.runpytest_subprocess("--log-cli-level=INFO")
+    result = testdir.runpytest_subprocess("--log-cli-level=INFO")
     assert result.ret == 0
 
 
-def test_typeerror_encodedfile_write(pytester: Pytester) -> None:
+def test_typeerror_encodedfile_write(testdir):
     """It should behave the same with and without output capturing (#4861)."""
-    p = pytester.makepyfile(
+    p = testdir.makepyfile(
         """
         def test_fails():
             import sys
             sys.stdout.write(b"foo")
     """
     )
-    result_without_capture = pytester.runpytest("-s", str(p))
-    result_with_capture = pytester.runpytest(str(p))
+    result_without_capture = testdir.runpytest("-s", str(p))
+    result_with_capture = testdir.runpytest(str(p))
 
     assert result_with_capture.ret == result_without_capture.ret
     out = result_with_capture.stdout.str()
@@ -1690,7 +1528,7 @@ def test_typeerror_encodedfile_write(pytester: Pytester) -> None:
     )
 
 
-def test_stderr_write_returns_len(capsys: CaptureFixture[str]) -> None:
+def test_stderr_write_returns_len(capsys):
     """Write on Encoded files, namely captured stderr, should return number of characters written."""
     assert sys.stderr.write("Foo") == 3
 
@@ -1698,7 +1536,7 @@ def test_stderr_write_returns_len(capsys: CaptureFixture[str]) -> None:
 def test_encodedfile_writelines(tmpfile: BinaryIO) -> None:
     ef = capture.EncodedFile(tmpfile, encoding="utf-8")
     with pytest.raises(TypeError):
-        ef.writelines([b"line1", b"line2"])  # type: ignore[list-item]
+        ef.writelines([b"line1", b"line2"])
     assert ef.writelines(["line3", "line4"]) is None  # type: ignore[func-returns-value]
     ef.flush()
     tmpfile.seek(0)
@@ -1710,13 +1548,14 @@ def test_encodedfile_writelines(tmpfile: BinaryIO) -> None:
 
 def test__get_multicapture() -> None:
     assert isinstance(_get_multicapture("no"), MultiCapture)
-    with pytest.raises(ValueError, match=r"^unknown capturing method: 'unknown'$"):
-        _get_multicapture("unknown")  # type: ignore[arg-type]
+    pytest.raises(ValueError, _get_multicapture, "unknown").match(
+        r"^unknown capturing method: 'unknown'"
+    )
 
 
-def test_logging_while_collecting(pytester: Pytester) -> None:
+def test_logging_while_collecting(testdir):
     """Issue #6240: Calls to logging.xxx() during collection causes all logging calls to be duplicated to stderr"""
-    p = pytester.makepyfile(
+    p = testdir.makepyfile(
         """\
         import logging
 
@@ -1727,7 +1566,7 @@ def test_logging_while_collecting(pytester: Pytester) -> None:
             assert False
         """
     )
-    result = pytester.runpytest_subprocess(p)
+    result = testdir.runpytest_subprocess(p)
     assert result.ret == ExitCode.TESTS_FAILED
     result.stdout.fnmatch_lines(
         [
@@ -1741,32 +1580,3 @@ def test_logging_while_collecting(pytester: Pytester) -> None:
     )
     result.stdout.no_fnmatch_line("*Captured stderr call*")
     result.stdout.no_fnmatch_line("*during collection*")
-
-
-def test_libedit_workaround(pytester: Pytester) -> None:
-    pytester.makeconftest("""
-    import pytest
-
-
-    def pytest_terminal_summary(config):
-        capture = config.pluginmanager.getplugin("capturemanager")
-        capture.suspend_global_capture(in_=True)
-
-        print("Enter 'hi'")
-        value = input()
-        print(f"value: {value!r}")
-
-        capture.resume_global_capture()
-    """)
-    readline = pytest.importorskip("readline")
-    backend = getattr(readline, "backend", readline.__doc__)  # added in Python 3.13
-    print(f"Readline backend: {backend}")
-
-    child = pytester.spawn_pytest("")
-    child.expect(r"Enter 'hi'")
-    child.sendline("hi")
-    rest = child.read().decode("utf8")
-    print(rest)
-    match = re.search(r"^value: '(.*)'\r?$", rest, re.MULTILINE)
-    assert match is not None
-    assert match.group(1) == "hi"

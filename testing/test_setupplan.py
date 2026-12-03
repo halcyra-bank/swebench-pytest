@@ -1,13 +1,6 @@
-from __future__ import annotations
-
-from _pytest.pytester import Pytester
-
-
-def test_show_fixtures_and_test(
-    pytester: Pytester, dummy_yaml_custom_test: None
-) -> None:
-    """Verify that fixtures are not executed."""
-    pytester.makepyfile(
+def test_show_fixtures_and_test(testdir, dummy_yaml_custom_test):
+    """ Verifies that fixtures are not executed. """
+    testdir.makepyfile(
         """
         import pytest
         @pytest.fixture
@@ -18,7 +11,7 @@ def test_show_fixtures_and_test(
     """
     )
 
-    result = pytester.runpytest("--setup-plan")
+    result = testdir.runpytest("--setup-plan")
     assert result.ret == 0
 
     result.stdout.fnmatch_lines(
@@ -26,10 +19,9 @@ def test_show_fixtures_and_test(
     )
 
 
-def test_show_multi_test_fixture_setup_and_teardown_correctly_simple(
-    pytester: Pytester,
-) -> None:
-    """Verify that when a fixture lives for longer than a single test, --setup-plan
+def test_show_multi_test_fixture_setup_and_teardown_correctly_simple(testdir):
+    """
+    Verify that when a fixture lives for longer than a single test, --setup-plan
     correctly displays the SETUP/TEARDOWN indicators the right number of times.
 
     As reported in https://github.com/pytest-dev/pytest/issues/2049
@@ -40,7 +32,7 @@ def test_show_multi_test_fixture_setup_and_teardown_correctly_simple(
     correct fixture lifetimes. It was purely a display bug for --setup-plan, and
     did not affect the related --setup-show or --setup-only.)
     """
-    pytester.makepyfile(
+    testdir.makepyfile(
         """
         import pytest
         @pytest.fixture(scope = 'class')
@@ -54,7 +46,7 @@ def test_show_multi_test_fixture_setup_and_teardown_correctly_simple(
     """
     )
 
-    result = pytester.runpytest("--setup-plan")
+    result = testdir.runpytest("--setup-plan")
     assert result.ret == 0
 
     setup_fragment = "SETUP    C fix"
@@ -75,11 +67,11 @@ def test_show_multi_test_fixture_setup_and_teardown_correctly_simple(
     assert teardown_count == 1
 
 
-def test_show_multi_test_fixture_setup_and_teardown_same_as_setup_show(
-    pytester: Pytester,
-) -> None:
-    """Verify that SETUP/TEARDOWN messages match what comes out of --setup-show."""
-    pytester.makepyfile(
+def test_show_multi_test_fixture_setup_and_teardown_same_as_setup_show(testdir):
+    """
+    Verify that SETUP/TEARDOWN messages match what comes out of --setup-show.
+    """
+    testdir.makepyfile(
         """
         import pytest
         @pytest.fixture(scope = 'session')
@@ -104,8 +96,8 @@ def test_show_multi_test_fixture_setup_and_teardown_same_as_setup_show(
     """
     )
 
-    plan_result = pytester.runpytest("--setup-plan")
-    show_result = pytester.runpytest("--setup-show")
+    plan_result = testdir.runpytest("--setup-plan")
+    show_result = testdir.runpytest("--setup-show")
 
     # the number and text of these lines should be identical
     plan_lines = [

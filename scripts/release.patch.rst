@@ -3,11 +3,13 @@ pytest-{version}
 
 pytest {version} has just been released to PyPI.
 
-This is a bug-fix release, being a drop-in replacement.
+This is a bug-fix release, being a drop-in replacement. To upgrade::
 
-The full changelog is available at https://docs.pytest.org/en/stable/changelog.html.
+  pip install --upgrade pytest
 
-Thanks to all of the contributors to this release:
+The full changelog is available at https://docs.pytest.org/en/latest/changelog.html.
+
+Thanks to all who contributed to this release, among them:
 
 {contributors}
 

@@ -1,93 +1,76 @@
-# mypy: allow-untyped-defs
-from __future__ import annotations
-
-import os
 import sys
 import textwrap
 from typing import Any
+from typing import Dict
 
 import _pytest._code
-from _pytest.config import ExitCode
-from _pytest.config.exceptions import UsageError
-from _pytest.main import Session
-from _pytest.monkeypatch import MonkeyPatch
-from _pytest.nodes import Collector
-from _pytest.pytester import Pytester
-from _pytest.python import Class
-from _pytest.python import Function
 import pytest
+from _pytest.config import ExitCode
+from _pytest.nodes import Collector
+from _pytest.pytester import Testdir
 
 
 class TestModule:
-    def test_failing_import(self, pytester: Pytester) -> None:
-        modcol = pytester.getmodulecol("import alksdjalskdjalkjals")
-        with pytest.raises(Collector.CollectError):
-            modcol.collect()
+    def test_failing_import(self, testdir):
+        modcol = testdir.getmodulecol("import alksdjalskdjalkjals")
+        pytest.raises(Collector.CollectError, modcol.collect)
 
-    def test_import_duplicate(self, pytester: Pytester) -> None:
-        a = pytester.mkdir("a")
-        b = pytester.mkdir("b")
-        p1 = a.joinpath("test_whatever.py")
-        p1.touch()
-        p2 = b.joinpath("test_whatever.py")
-        p2.touch()
-        # ensure we don't have it imported already
-        sys.modules.pop(p1.stem, None)
-
-        result = pytester.runpytest()
+    def test_import_duplicate(self, testdir):
+        a = testdir.mkdir("a")
+        b = testdir.mkdir("b")
+        p = a.ensure("test_whatever.py")
+        p.pyimport()
+        del sys.modules["test_whatever"]
+        b.ensure("test_whatever.py")
+        result = testdir.runpytest()
         result.stdout.fnmatch_lines(
             [
                 "*import*mismatch*",
                 "*imported*test_whatever*",
-                f"*{p1}*",
+                "*%s*" % a.join("test_whatever.py"),
                 "*not the same*",
-                f"*{p2}*",
+                "*%s*" % b.join("test_whatever.py"),
                 "*HINT*",
             ]
         )
 
-    def test_import_prepend_append(
-        self, pytester: Pytester, monkeypatch: MonkeyPatch
-    ) -> None:
-        root1 = pytester.mkdir("root1")
-        root2 = pytester.mkdir("root2")
-        root1.joinpath("x456.py").touch()
-        root2.joinpath("x456.py").touch()
-        p = root2.joinpath("test_x456.py")
+    def test_import_prepend_append(self, testdir, monkeypatch):
+        root1 = testdir.mkdir("root1")
+        root2 = testdir.mkdir("root2")
+        root1.ensure("x456.py")
+        root2.ensure("x456.py")
+        p = root2.join("test_x456.py")
         monkeypatch.syspath_prepend(str(root1))
-        p.write_text(
+        p.write(
             textwrap.dedent(
-                f"""\
+                """\
                 import x456
                 def test():
-                    assert x456.__file__.startswith({str(root2)!r})
-                """
-            ),
-            encoding="utf-8",
+                    assert x456.__file__.startswith({!r})
+                """.format(
+                    str(root2)
+                )
+            )
         )
-        with monkeypatch.context() as mp:
-            mp.chdir(root2)
-            reprec = pytester.inline_run("--import-mode=append")
+        with root2.as_cwd():
+            reprec = testdir.inline_run("--import-mode=append")
             reprec.assertoutcome(passed=0, failed=1)
-            reprec = pytester.inline_run()
+            reprec = testdir.inline_run()
             reprec.assertoutcome(passed=1)
 
-    def test_syntax_error_in_module(self, pytester: Pytester) -> None:
-        modcol = pytester.getmodulecol("this is a syntax error")
-        with pytest.raises(modcol.CollectError):
-            modcol.collect()
-        with pytest.raises(modcol.CollectError):
-            modcol.collect()
+    def test_syntax_error_in_module(self, testdir):
+        modcol = testdir.getmodulecol("this is a syntax error")
+        pytest.raises(modcol.CollectError, modcol.collect)
+        pytest.raises(modcol.CollectError, modcol.collect)
 
-    def test_module_considers_pluginmanager_at_import(self, pytester: Pytester) -> None:
-        modcol = pytester.getmodulecol("pytest_plugins='xasdlkj',")
-        with pytest.raises(UsageError):
-            modcol.obj()
+    def test_module_considers_pluginmanager_at_import(self, testdir):
+        modcol = testdir.getmodulecol("pytest_plugins='xasdlkj',")
+        pytest.raises(ImportError, lambda: modcol.obj)
 
-    def test_invalid_test_module_name(self, pytester: Pytester) -> None:
-        a = pytester.mkdir("a")
-        a.joinpath("test_one.part1.py").touch()
-        result = pytester.runpytest()
+    def test_invalid_test_module_name(self, testdir):
+        a = testdir.mkdir("a")
+        a.ensure("test_one.part1.py")
+        result = testdir.runpytest()
         result.stdout.fnmatch_lines(
             [
                 "ImportError while importing test module*test_one.part1*",
@@ -96,26 +79,24 @@ class TestModule:
         )
 
     @pytest.mark.parametrize("verbose", [0, 1, 2])
-    def test_show_traceback_import_error(
-        self, pytester: Pytester, verbose: int
-    ) -> None:
+    def test_show_traceback_import_error(self, testdir, verbose):
         """Import errors when collecting modules should display the traceback (#1976).
 
         With low verbosity we omit pytest and internal modules, otherwise show all traceback entries.
         """
-        pytester.makepyfile(
+        testdir.makepyfile(
             foo_traceback_import_error="""
                from bar_traceback_import_error import NOT_AVAILABLE
            """,
             bar_traceback_import_error="",
         )
-        pytester.makepyfile(
+        testdir.makepyfile(
             """
                import foo_traceback_import_error
         """
         )
         args = ("-v",) * verbose
-        result = pytester.runpytest(*args)
+        result = testdir.runpytest(*args)
         result.stdout.fnmatch_lines(
             [
                 "ImportError while importing test module*",
@@ -132,12 +113,12 @@ class TestModule:
         else:
             assert "_pytest" not in stdout
 
-    def test_show_traceback_import_error_unicode(self, pytester: Pytester) -> None:
+    def test_show_traceback_import_error_unicode(self, testdir):
         """Check test modules collected which raise ImportError with unicode messages
         are handled properly (#2336).
         """
-        pytester.makepyfile("raise ImportError('Something bad happened ☺')")
-        result = pytester.runpytest()
+        testdir.makepyfile("raise ImportError('Something bad happened ☺')")
+        result = testdir.runpytest()
         result.stdout.fnmatch_lines(
             [
                 "ImportError while importing test module*",
@@ -149,15 +130,15 @@ class TestModule:
 
 
 class TestClass:
-    def test_class_with_init_warning(self, pytester: Pytester) -> None:
-        pytester.makepyfile(
+    def test_class_with_init_warning(self, testdir):
+        testdir.makepyfile(
             """
             class TestClass1(object):
                 def __init__(self):
                     pass
         """
         )
-        result = pytester.runpytest()
+        result = testdir.runpytest()
         result.stdout.fnmatch_lines(
             [
                 "*cannot collect test class 'TestClass1' because it has "
@@ -165,15 +146,15 @@ class TestClass:
             ]
         )
 
-    def test_class_with_new_warning(self, pytester: Pytester) -> None:
-        pytester.makepyfile(
+    def test_class_with_new_warning(self, testdir):
+        testdir.makepyfile(
             """
             class TestClass1(object):
                 def __new__(self):
                     pass
         """
         )
-        result = pytester.runpytest()
+        result = testdir.runpytest()
         result.stdout.fnmatch_lines(
             [
                 "*cannot collect test class 'TestClass1' because it has "
@@ -181,19 +162,19 @@ class TestClass:
             ]
         )
 
-    def test_class_subclassobject(self, pytester: Pytester) -> None:
-        pytester.getmodulecol(
+    def test_class_subclassobject(self, testdir):
+        testdir.getmodulecol(
             """
             class test(object):
                 pass
         """
         )
-        result = pytester.runpytest()
+        result = testdir.runpytest()
         result.stdout.fnmatch_lines(["*collected 0*"])
 
-    def test_static_method(self, pytester: Pytester) -> None:
+    def test_static_method(self, testdir):
         """Support for collecting staticmethod tests (#2528, #2699)"""
-        pytester.getmodulecol(
+        testdir.getmodulecol(
             """
             import pytest
             class Test(object):
@@ -210,11 +191,11 @@ class TestClass:
                     assert fix == 1
         """
         )
-        result = pytester.runpytest()
+        result = testdir.runpytest()
         result.stdout.fnmatch_lines(["*collected 2 items*", "*2 passed in*"])
 
-    def test_setup_teardown_class_as_classmethod(self, pytester: Pytester) -> None:
-        pytester.makepyfile(
+    def test_setup_teardown_class_as_classmethod(self, testdir):
+        testdir.makepyfile(
             test_mod1="""
             class TestClassMethod(object):
                 @classmethod
@@ -227,11 +208,11 @@ class TestClass:
                     pass
         """
         )
-        result = pytester.runpytest()
+        result = testdir.runpytest()
         result.stdout.fnmatch_lines(["*1 passed*"])
 
-    def test_issue1035_obj_has_getattr(self, pytester: Pytester) -> None:
-        modcol = pytester.getmodulecol(
+    def test_issue1035_obj_has_getattr(self, testdir):
+        modcol = testdir.getmodulecol(
             """
             class Chameleon(object):
                 def __getattr__(self, name):
@@ -242,22 +223,22 @@ class TestClass:
         colitems = modcol.collect()
         assert len(colitems) == 0
 
-    def test_issue1579_namedtuple(self, pytester: Pytester) -> None:
-        pytester.makepyfile(
+    def test_issue1579_namedtuple(self, testdir):
+        testdir.makepyfile(
             """
             import collections
 
             TestCase = collections.namedtuple('TestCase', ['a'])
         """
         )
-        result = pytester.runpytest()
+        result = testdir.runpytest()
         result.stdout.fnmatch_lines(
             "*cannot collect test class 'TestCase' "
             "because it has a __new__ constructor*"
         )
 
-    def test_issue2234_property(self, pytester: Pytester) -> None:
-        pytester.makepyfile(
+    def test_issue2234_property(self, testdir):
+        testdir.makepyfile(
             """
             class TestCase(object):
                 @property
@@ -265,117 +246,29 @@ class TestClass:
                     raise NotImplementedError()
         """
         )
-        result = pytester.runpytest()
+        result = testdir.runpytest()
         assert result.ret == ExitCode.NO_TESTS_COLLECTED
-
-    def test_does_not_discover_properties(self, pytester: Pytester) -> None:
-        """Regression test for #12446."""
-        pytester.makepyfile(
-            """\
-            class TestCase:
-                @property
-                def oops(self):
-                    raise SystemExit('do not call me!')
-            """
-        )
-        result = pytester.runpytest()
-        assert result.ret == ExitCode.NO_TESTS_COLLECTED
-
-    def test_does_not_discover_instance_descriptors(self, pytester: Pytester) -> None:
-        """Regression test for #12446."""
-        pytester.makepyfile(
-            """\
-            # not `@property`, but it acts like one
-            # this should cover the case of things like `@cached_property` / etc.
-            class MyProperty:
-                def __init__(self, func):
-                    self._func = func
-                def __get__(self, inst, owner):
-                    if inst is None:
-                        return self
-                    else:
-                        return self._func.__get__(inst, owner)()
-
-            class TestCase:
-                @MyProperty
-                def oops(self):
-                    raise SystemExit('do not call me!')
-            """
-        )
-        result = pytester.runpytest()
-        assert result.ret == ExitCode.NO_TESTS_COLLECTED
-
-    def test_does_not_eval_properties_when_collecting_tests(
-        self, pytester: Pytester
-    ) -> None:
-        """Regression test for #2568.
-
-        Properties on a test class must only be evaluated when a test accesses
-        them, not during collection or fixture parsing.
-        """
-        pytester.makepyfile(
-            """\
-            calls = []
-
-            class TestCase:
-                @property
-                def prop(self):
-                    calls.append(1)
-                    return len(calls)
-
-                def test_prop(self):
-                    assert self.prop == 1
-            """
-        )
-        result = pytester.runpytest()
-        result.assert_outcomes(passed=1)
-
-    def test_abstract_class_is_not_collected(self, pytester: Pytester) -> None:
-        """Regression test for #12275 (non-unittest version)."""
-        pytester.makepyfile(
-            """
-            import abc
-
-            class TestBase(abc.ABC):
-                @abc.abstractmethod
-                def abstract1(self): pass
-
-                @abc.abstractmethod
-                def abstract2(self): pass
-
-                def test_it(self): pass
-
-            class TestPartial(TestBase):
-                def abstract1(self): pass
-
-            class TestConcrete(TestPartial):
-                def abstract2(self): pass
-            """
-        )
-        result = pytester.runpytest()
-        assert result.ret == ExitCode.OK
-        result.assert_outcomes(passed=1)
 
 
 class TestFunction:
-    def test_getmodulecollector(self, pytester: Pytester) -> None:
-        item = pytester.getitem("def test_func(): pass")
+    def test_getmodulecollector(self, testdir):
+        item = testdir.getitem("def test_func(): pass")
         modcol = item.getparent(pytest.Module)
         assert isinstance(modcol, pytest.Module)
         assert hasattr(modcol.obj, "test_func")
 
     @pytest.mark.filterwarnings("default")
-    def test_function_as_object_instance_ignored(self, pytester: Pytester) -> None:
-        pytester.makepyfile(
+    def test_function_as_object_instance_ignored(self, testdir):
+        testdir.makepyfile(
             """
             class A(object):
-                def __call__(self, tmp_path):
+                def __call__(self, tmpdir):
                     0/0
 
             test_a = A()
         """
         )
-        result = pytester.runpytest()
+        result = testdir.runpytest()
         result.stdout.fnmatch_lines(
             [
                 "collected 0 items",
@@ -385,37 +278,37 @@ class TestFunction:
         )
 
     @staticmethod
-    def make_function(pytester: Pytester, **kwargs: Any) -> Any:
+    def make_function(testdir, **kwargs):
         from _pytest.fixtures import FixtureManager
 
-        config = pytester.parseconfigure()
-        session = Session.from_config(config)
+        config = testdir.parseconfigure()
+        session = testdir.Session.from_config(config)
         session._fixturemanager = FixtureManager(session)
 
         return pytest.Function.from_parent(parent=session, **kwargs)
 
-    def test_function_equality(self, pytester: Pytester) -> None:
+    def test_function_equality(self, testdir):
         def func1():
             pass
 
         def func2():
             pass
 
-        f1 = self.make_function(pytester, name="name", callobj=func1)
+        f1 = self.make_function(testdir, name="name", callobj=func1)
         assert f1 == f1
         f2 = self.make_function(
-            pytester, name="name", callobj=func2, originalname="foobar"
+            testdir, name="name", callobj=func2, originalname="foobar"
         )
         assert f1 != f2
 
-    def test_repr_produces_actual_test_id(self, pytester: Pytester) -> None:
+    def test_repr_produces_actual_test_id(self, testdir):
         f = self.make_function(
-            pytester, name=r"test[\xe5]", callobj=self.test_repr_produces_actual_test_id
+            testdir, name=r"test[\xe5]", callobj=self.test_repr_produces_actual_test_id
         )
         assert repr(f) == r"<Function test[\xe5]>"
 
-    def test_issue197_parametrize_emptyset(self, pytester: Pytester) -> None:
-        pytester.makepyfile(
+    def test_issue197_parametrize_emptyset(self, testdir):
+        testdir.makepyfile(
             """
             import pytest
             @pytest.mark.parametrize('arg', [])
@@ -423,11 +316,11 @@ class TestFunction:
                 pass
         """
         )
-        reprec = pytester.inline_run()
+        reprec = testdir.inline_run()
         reprec.assertoutcome(skipped=1)
 
-    def test_single_tuple_unwraps_values(self, pytester: Pytester) -> None:
-        pytester.makepyfile(
+    def test_single_tuple_unwraps_values(self, testdir):
+        testdir.makepyfile(
             """
             import pytest
             @pytest.mark.parametrize(('arg',), [(1,)])
@@ -435,11 +328,11 @@ class TestFunction:
                 assert arg == 1
         """
         )
-        reprec = pytester.inline_run()
+        reprec = testdir.inline_run()
         reprec.assertoutcome(passed=1)
 
-    def test_issue213_parametrize_value_no_equal(self, pytester: Pytester) -> None:
-        pytester.makepyfile(
+    def test_issue213_parametrize_value_no_equal(self, testdir):
+        testdir.makepyfile(
             """
             import pytest
             class A(object):
@@ -450,12 +343,12 @@ class TestFunction:
                 assert arg.__class__.__name__ == "A"
         """
         )
-        reprec = pytester.inline_run("--fulltrace")
+        reprec = testdir.inline_run("--fulltrace")
         reprec.assertoutcome(passed=1)
 
-    def test_parametrize_with_non_hashable_values(self, pytester: Pytester) -> None:
+    def test_parametrize_with_non_hashable_values(self, testdir):
         """Test parametrization with non-hashable values."""
-        pytester.makepyfile(
+        testdir.makepyfile(
             """
             archival_mapping = {
                 '1.0': {'tag': '1.0'},
@@ -470,14 +363,12 @@ class TestFunction:
                 assert value == archival_mapping[key]
         """
         )
-        rec = pytester.inline_run()
+        rec = testdir.inline_run()
         rec.assertoutcome(passed=2)
 
-    def test_parametrize_with_non_hashable_values_indirect(
-        self, pytester: Pytester
-    ) -> None:
+    def test_parametrize_with_non_hashable_values_indirect(self, testdir):
         """Test parametrization with non-hashable values with indirect parametrization."""
-        pytester.makepyfile(
+        testdir.makepyfile(
             """
             archival_mapping = {
                 '1.0': {'tag': '1.0'},
@@ -501,12 +392,12 @@ class TestFunction:
                 assert value == archival_mapping[key]
         """
         )
-        rec = pytester.inline_run()
+        rec = testdir.inline_run()
         rec.assertoutcome(passed=2)
 
-    def test_parametrize_overrides_fixture(self, pytester: Pytester) -> None:
+    def test_parametrize_overrides_fixture(self, testdir):
         """Test parametrization when parameter overrides existing fixture with same name."""
-        pytester.makepyfile(
+        testdir.makepyfile(
             """
             import pytest
 
@@ -530,14 +421,12 @@ class TestFunction:
                 assert value == 'overridden'
         """
         )
-        rec = pytester.inline_run()
+        rec = testdir.inline_run()
         rec.assertoutcome(passed=3)
 
-    def test_parametrize_overrides_parametrized_fixture(
-        self, pytester: Pytester
-    ) -> None:
+    def test_parametrize_overrides_parametrized_fixture(self, testdir):
         """Test parametrization when parameter overrides existing parametrized fixture with same name."""
-        pytester.makepyfile(
+        testdir.makepyfile(
             """
             import pytest
 
@@ -551,50 +440,12 @@ class TestFunction:
                 assert value == 'overridden'
         """
         )
-        rec = pytester.inline_run()
+        rec = testdir.inline_run()
         rec.assertoutcome(passed=1)
 
-    def test_parametrize_overrides_parametrized_fixture_with_unrelated_indirect(
-        self, pytester: Pytester
-    ) -> None:
-        """Test parametrization when parameter overrides existing parametrized fixture with same name,
-        and there is an unrelated indirect param.
-
-        Regression test for #13974.
-        """
-        pytester.makepyfile(
-            """
-            import pytest
-
-            @pytest.fixture(params=["a", "b"])
-            def target(request):
-                return request.param
-
-            @pytest.fixture
-            def val(request):
-                return int(request.param)
-
-            @pytest.mark.parametrize(
-                ["val", "target"],
-                [
-                    ("1", 1),
-                    ("2", 2),
-                ],
-                indirect=["val"],
-            )
-            def test(val, target):
-                assert val == target
-            """
-        )
-        result = pytester.runpytest()
-        assert result.ret == 0
-        result.assert_outcomes(passed=2)
-
-    def test_parametrize_overrides_indirect_dependency_fixture(
-        self, pytester: Pytester
-    ) -> None:
+    def test_parametrize_overrides_indirect_dependency_fixture(self, testdir):
         """Test parametrization when parameter overrides a fixture that a test indirectly depends on"""
-        pytester.makepyfile(
+        testdir.makepyfile(
             """
             import pytest
 
@@ -620,11 +471,11 @@ class TestFunction:
                assert not fix3_instantiated
         """
         )
-        rec = pytester.inline_run()
+        rec = testdir.inline_run()
         rec.assertoutcome(passed=1)
 
-    def test_parametrize_with_mark(self, pytester: Pytester) -> None:
-        items = pytester.getitems(
+    def test_parametrize_with_mark(self, testdir):
+        items = testdir.getitems(
             """
             import pytest
             @pytest.mark.foo
@@ -644,8 +495,8 @@ class TestFunction:
         )
         assert "foo" in keywords[1] and "bar" in keywords[1] and "baz" in keywords[1]
 
-    def test_parametrize_with_empty_string_arguments(self, pytester: Pytester) -> None:
-        items = pytester.getitems(
+    def test_parametrize_with_empty_string_arguments(self, testdir):
+        items = testdir.getitems(
             """\
             import pytest
 
@@ -657,8 +508,8 @@ class TestFunction:
         names = {item.name for item in items}
         assert names == {"test[-]", "test[ -]", "test[- ]", "test[ - ]"}
 
-    def test_function_equality_with_callspec(self, pytester: Pytester) -> None:
-        items = pytester.getitems(
+    def test_function_equality_with_callspec(self, testdir):
+        items = testdir.getitems(
             """
             import pytest
             @pytest.mark.parametrize('arg', [1,2])
@@ -669,8 +520,8 @@ class TestFunction:
         assert items[0] != items[1]
         assert not (items[0] == items[1])
 
-    def test_pyfunc_call(self, pytester: Pytester) -> None:
-        item = pytester.getitem("def test_func(): raise ValueError")
+    def test_pyfunc_call(self, testdir):
+        item = testdir.getitem("def test_func(): raise ValueError")
         config = item.config
 
         class MyPlugin1:
@@ -686,8 +537,8 @@ class TestFunction:
         config.hook.pytest_runtest_setup(item=item)
         config.hook.pytest_pyfunc_call(pyfuncitem=item)
 
-    def test_multiple_parametrize(self, pytester: Pytester) -> None:
-        modcol = pytester.getmodulecol(
+    def test_multiple_parametrize(self, testdir):
+        modcol = testdir.getmodulecol(
             """
             import pytest
             @pytest.mark.parametrize('x', [0, 1])
@@ -702,8 +553,8 @@ class TestFunction:
         assert colitems[2].name == "test1[3-0]"
         assert colitems[3].name == "test1[3-1]"
 
-    def test_issue751_multiple_parametrize_with_ids(self, pytester: Pytester) -> None:
-        modcol = pytester.getmodulecol(
+    def test_issue751_multiple_parametrize_with_ids(self, testdir):
+        modcol = testdir.getmodulecol(
             """
             import pytest
             @pytest.mark.parametrize('x', [0], ids=['c'])
@@ -715,14 +566,14 @@ class TestFunction:
                     pass
         """
         )
-        colitems = modcol.collect()[0].collect()
+        colitems = modcol.collect()[0].collect()[0].collect()
         assert colitems[0].name == "test1[a-c]"
         assert colitems[1].name == "test1[b-c]"
         assert colitems[2].name == "test2[a-c]"
         assert colitems[3].name == "test2[b-c]"
 
-    def test_parametrize_skipif(self, pytester: Pytester) -> None:
-        pytester.makepyfile(
+    def test_parametrize_skipif(self, testdir):
+        testdir.makepyfile(
             """
             import pytest
 
@@ -733,11 +584,11 @@ class TestFunction:
                 assert x < 2
         """
         )
-        result = pytester.runpytest()
+        result = testdir.runpytest()
         result.stdout.fnmatch_lines(["* 2 passed, 1 skipped in *"])
 
-    def test_parametrize_skip(self, pytester: Pytester) -> None:
-        pytester.makepyfile(
+    def test_parametrize_skip(self, testdir):
+        testdir.makepyfile(
             """
             import pytest
 
@@ -748,11 +599,11 @@ class TestFunction:
                 assert x < 2
         """
         )
-        result = pytester.runpytest()
+        result = testdir.runpytest()
         result.stdout.fnmatch_lines(["* 2 passed, 1 skipped in *"])
 
-    def test_parametrize_skipif_no_skip(self, pytester: Pytester) -> None:
-        pytester.makepyfile(
+    def test_parametrize_skipif_no_skip(self, testdir):
+        testdir.makepyfile(
             """
             import pytest
 
@@ -763,11 +614,11 @@ class TestFunction:
                 assert x < 2
         """
         )
-        result = pytester.runpytest()
+        result = testdir.runpytest()
         result.stdout.fnmatch_lines(["* 1 failed, 2 passed in *"])
 
-    def test_parametrize_xfail(self, pytester: Pytester) -> None:
-        pytester.makepyfile(
+    def test_parametrize_xfail(self, testdir):
+        testdir.makepyfile(
             """
             import pytest
 
@@ -778,11 +629,11 @@ class TestFunction:
                 assert x < 2
         """
         )
-        result = pytester.runpytest()
+        result = testdir.runpytest()
         result.stdout.fnmatch_lines(["* 2 passed, 1 xfailed in *"])
 
-    def test_parametrize_passed(self, pytester: Pytester) -> None:
-        pytester.makepyfile(
+    def test_parametrize_passed(self, testdir):
+        testdir.makepyfile(
             """
             import pytest
 
@@ -793,11 +644,11 @@ class TestFunction:
                 pass
         """
         )
-        result = pytester.runpytest()
+        result = testdir.runpytest()
         result.stdout.fnmatch_lines(["* 2 passed, 1 xpassed in *"])
 
-    def test_parametrize_xfail_passed(self, pytester: Pytester) -> None:
-        pytester.makepyfile(
+    def test_parametrize_xfail_passed(self, testdir):
+        testdir.makepyfile(
             """
             import pytest
 
@@ -808,11 +659,11 @@ class TestFunction:
                 pass
         """
         )
-        result = pytester.runpytest()
+        result = testdir.runpytest()
         result.stdout.fnmatch_lines(["* 3 passed in *"])
 
-    def test_function_originalname(self, pytester: Pytester) -> None:
-        items = pytester.getitems(
+    def test_function_originalname(self, testdir: Testdir) -> None:
+        items = testdir.getitems(
             """
             import pytest
 
@@ -834,14 +685,14 @@ class TestFunction:
             "test_no_param",
         ]
 
-    def test_function_with_square_brackets(self, pytester: Pytester) -> None:
+    def test_function_with_square_brackets(self, testdir: Testdir) -> None:
         """Check that functions with square brackets don't cause trouble."""
-        p1 = pytester.makepyfile(
+        p1 = testdir.makepyfile(
             """
             locals()["test_foo[name]"] = lambda: None
             """
         )
-        result = pytester.runpytest("-v", str(p1))
+        result = testdir.runpytest("-v", str(p1))
         result.stdout.fnmatch_lines(
             [
                 "test_function_with_square_brackets.py::test_foo[[]name[]] PASSED *",
@@ -851,23 +702,23 @@ class TestFunction:
 
 
 class TestSorting:
-    def test_check_equality(self, pytester: Pytester) -> None:
-        modcol = pytester.getmodulecol(
+    def test_check_equality(self, testdir) -> None:
+        modcol = testdir.getmodulecol(
             """
             def test_pass(): pass
             def test_fail(): assert 0
         """
         )
-        fn1 = pytester.collect_by_name(modcol, "test_pass")
+        fn1 = testdir.collect_by_name(modcol, "test_pass")
         assert isinstance(fn1, pytest.Function)
-        fn2 = pytester.collect_by_name(modcol, "test_pass")
+        fn2 = testdir.collect_by_name(modcol, "test_pass")
         assert isinstance(fn2, pytest.Function)
 
         assert fn1 == fn2
         assert fn1 != modcol
         assert hash(fn1) == hash(fn2)
 
-        fn3 = pytester.collect_by_name(modcol, "test_fail")
+        fn3 = testdir.collect_by_name(modcol, "test_fail")
         assert isinstance(fn3, pytest.Function)
         assert not (fn1 == fn3)
         assert fn1 != fn3
@@ -879,8 +730,8 @@ class TestSorting:
             assert [1, 2, 3] != fn  # type: ignore[comparison-overlap]
             assert modcol != fn
 
-    def test_allow_sane_sorting_for_decorators(self, pytester: Pytester) -> None:
-        modcol = pytester.getmodulecol(
+    def test_allow_sane_sorting_for_decorators(self, testdir):
+        modcol = testdir.getmodulecol(
             """
             def dec(f):
                 g = lambda: f(2)
@@ -901,101 +752,67 @@ class TestSorting:
         assert len(colitems) == 2
         assert [item.name for item in colitems] == ["test_b", "test_a"]
 
-    def test_ordered_by_definition_order(self, pytester: Pytester) -> None:
-        pytester.makepyfile(
-            """\
-            class Test1:
-                def test_foo(self): pass
-                def test_bar(self): pass
-            class Test2:
-                def test_foo(self): pass
-                test_bar = Test1.test_bar
-            class Test3(Test2):
-                def test_baz(self): pass
-            """
-        )
-        result = pytester.runpytest("--collect-only")
-        result.stdout.fnmatch_lines(
-            [
-                "*Class Test1*",
-                "*Function test_foo*",
-                "*Function test_bar*",
-                "*Class Test2*",
-                # previously the order was flipped due to Test1.test_bar reference
-                "*Function test_foo*",
-                "*Function test_bar*",
-                "*Class Test3*",
-                "*Function test_foo*",
-                "*Function test_bar*",
-                "*Function test_baz*",
-            ]
-        )
-
 
 class TestConftestCustomization:
-    def test_pytest_pycollect_module(self, pytester: Pytester) -> None:
-        pytester.makeconftest(
+    def test_pytest_pycollect_module(self, testdir):
+        testdir.makeconftest(
             """
             import pytest
             class MyModule(pytest.Module):
                 pass
-            def pytest_pycollect_makemodule(module_path, parent):
-                if module_path.name == "test_xyz.py":
-                    return MyModule.from_parent(path=module_path, parent=parent)
+            def pytest_pycollect_makemodule(path, parent):
+                if path.basename == "test_xyz.py":
+                    return MyModule(path, parent)
         """
         )
-        pytester.makepyfile("def test_some(): pass")
-        pytester.makepyfile(test_xyz="def test_func(): pass")
-        result = pytester.runpytest("--collect-only")
+        testdir.makepyfile("def test_some(): pass")
+        testdir.makepyfile(test_xyz="def test_func(): pass")
+        result = testdir.runpytest("--collect-only")
         result.stdout.fnmatch_lines(["*<Module*test_pytest*", "*<MyModule*xyz*"])
 
-    def test_customized_pymakemodule_issue205_subdir(self, pytester: Pytester) -> None:
-        b = pytester.path.joinpath("a", "b")
-        b.mkdir(parents=True)
-        b.joinpath("conftest.py").write_text(
+    def test_customized_pymakemodule_issue205_subdir(self, testdir):
+        b = testdir.mkdir("a").mkdir("b")
+        b.join("conftest.py").write(
             textwrap.dedent(
                 """\
                 import pytest
-                @pytest.hookimpl(wrapper=True)
+                @pytest.hookimpl(hookwrapper=True)
                 def pytest_pycollect_makemodule():
-                    mod = yield
+                    outcome = yield
+                    mod = outcome.get_result()
                     mod.obj.hello = "world"
-                    return mod
                 """
-            ),
-            encoding="utf-8",
+            )
         )
-        b.joinpath("test_module.py").write_text(
+        b.join("test_module.py").write(
             textwrap.dedent(
                 """\
                 def test_hello():
                     assert hello == "world"
                 """
-            ),
-            encoding="utf-8",
+            )
         )
-        reprec = pytester.inline_run()
+        reprec = testdir.inline_run()
         reprec.assertoutcome(passed=1)
 
-    def test_customized_pymakeitem(self, pytester: Pytester) -> None:
-        b = pytester.path.joinpath("a", "b")
-        b.mkdir(parents=True)
-        b.joinpath("conftest.py").write_text(
+    def test_customized_pymakeitem(self, testdir):
+        b = testdir.mkdir("a").mkdir("b")
+        b.join("conftest.py").write(
             textwrap.dedent(
                 """\
                 import pytest
-                @pytest.hookimpl(wrapper=True)
+                @pytest.hookimpl(hookwrapper=True)
                 def pytest_pycollect_makeitem():
-                    result = yield
-                    if result:
-                        for func in result:
-                            func._some123 = "world"
-                    return result
+                    outcome = yield
+                    if outcome.excinfo is None:
+                        result = outcome.get_result()
+                        if result:
+                            for func in result:
+                                func._some123 = "world"
                 """
-            ),
-            encoding="utf-8",
+            )
         )
-        b.joinpath("test_module.py").write_text(
+        b.join("test_module.py").write(
             textwrap.dedent(
                 """\
                 import pytest
@@ -1006,132 +823,106 @@ class TestConftestCustomization:
                 def test_hello(obj):
                     assert obj == "world"
                 """
-            ),
-            encoding="utf-8",
+            )
         )
-        reprec = pytester.inline_run()
+        reprec = testdir.inline_run()
         reprec.assertoutcome(passed=1)
 
-    def test_pytest_pycollect_makeitem(self, pytester: Pytester) -> None:
-        pytester.makeconftest(
+    def test_pytest_pycollect_makeitem(self, testdir):
+        testdir.makeconftest(
             """
             import pytest
             class MyFunction(pytest.Function):
                 pass
             def pytest_pycollect_makeitem(collector, name, obj):
                 if name == "some":
-                    return MyFunction.from_parent(name=name, parent=collector)
+                    return MyFunction(name, collector)
         """
         )
-        pytester.makepyfile("def some(): pass")
-        result = pytester.runpytest("--collect-only")
+        testdir.makepyfile("def some(): pass")
+        result = testdir.runpytest("--collect-only")
         result.stdout.fnmatch_lines(["*MyFunction*some*"])
 
-    def test_issue2369_collect_module_fileext(self, pytester: Pytester) -> None:
+    def test_makeitem_non_underscore(self, testdir, monkeypatch):
+        modcol = testdir.getmodulecol("def _hello(): pass")
+        values = []
+        monkeypatch.setattr(
+            pytest.Module, "_makeitem", lambda self, name, obj: values.append(name)
+        )
+        values = modcol.collect()
+        assert "_hello" not in values
+
+    def test_issue2369_collect_module_fileext(self, testdir):
         """Ensure we can collect files with weird file extensions as Python
         modules (#2369)"""
-        # Implement a little meta path finder to import files containing
+        # We'll implement a little finder and loader to import files containing
         # Python source code whose file extension is ".narf".
-        pytester.makeconftest(
+        testdir.makeconftest(
             """
-            import sys
-            import os.path
-            from importlib.util import spec_from_loader
-            from importlib.machinery import SourceFileLoader
+            import sys, os, imp
             from _pytest.python import Module
 
-            class MetaPathFinder:
-                def find_spec(self, fullname, path, target=None):
-                    if os.path.exists(fullname + ".narf"):
-                        return spec_from_loader(
-                            fullname,
-                            SourceFileLoader(fullname, fullname + ".narf"),
-                        )
-            sys.meta_path.append(MetaPathFinder())
+            class Loader(object):
+                def load_module(self, name):
+                    return imp.load_source(name, name + ".narf")
+            class Finder(object):
+                def find_module(self, name, path=None):
+                    if os.path.exists(name + ".narf"):
+                        return Loader()
+            sys.meta_path.append(Finder())
 
-            def pytest_collect_file(file_path, parent):
-                if file_path.suffix == ".narf":
-                    return Module.from_parent(path=file_path, parent=parent)
-            """
+            def pytest_collect_file(path, parent):
+                if path.ext == ".narf":
+                    return Module(path, parent)"""
         )
-        pytester.makefile(
+        testdir.makefile(
             ".narf",
             """\
             def test_something():
                 assert 1 + 1 == 2""",
         )
         # Use runpytest_subprocess, since we're futzing with sys.meta_path.
-        result = pytester.runpytest_subprocess()
+        result = testdir.runpytest_subprocess()
         result.stdout.fnmatch_lines(["*1 passed*"])
 
-    def test_early_ignored_attributes(self, pytester: Pytester) -> None:
-        """Builtin attributes should be ignored early on, even if
-        configuration would otherwise allow them.
 
-        This tests a performance optimization, not correctness, really,
-        although it tests PytestCollectionWarning is not raised, while
-        it would have been raised otherwise.
-        """
-        pytester.makeini(
-            """
-            [pytest]
-            python_classes=*
-            python_functions=*
-        """
-        )
-        pytester.makepyfile(
-            """
-            class TestEmpty:
-                pass
-            test_empty = TestEmpty()
-            def test_real():
-                pass
-        """
-        )
-        items, rec = pytester.inline_genitems()
-        assert rec.ret == 0
-        assert len(items) == 1
-
-
-def test_setup_only_available_in_subdir(pytester: Pytester) -> None:
-    sub1 = pytester.mkpydir("sub1")
-    sub2 = pytester.mkpydir("sub2")
-    sub1.joinpath("conftest.py").write_text(
+def test_setup_only_available_in_subdir(testdir):
+    sub1 = testdir.mkpydir("sub1")
+    sub2 = testdir.mkpydir("sub2")
+    sub1.join("conftest.py").write(
         textwrap.dedent(
             """\
             import pytest
             def pytest_runtest_setup(item):
-                assert item.path.stem == "test_in_sub1"
+                assert item.fspath.purebasename == "test_in_sub1"
             def pytest_runtest_call(item):
-                assert item.path.stem == "test_in_sub1"
+                assert item.fspath.purebasename == "test_in_sub1"
             def pytest_runtest_teardown(item):
-                assert item.path.stem == "test_in_sub1"
+                assert item.fspath.purebasename == "test_in_sub1"
             """
-        ),
-        encoding="utf-8",
+        )
     )
-    sub2.joinpath("conftest.py").write_text(
+    sub2.join("conftest.py").write(
         textwrap.dedent(
             """\
             import pytest
             def pytest_runtest_setup(item):
-                assert item.path.stem == "test_in_sub2"
+                assert item.fspath.purebasename == "test_in_sub2"
             def pytest_runtest_call(item):
-                assert item.path.stem == "test_in_sub2"
+                assert item.fspath.purebasename == "test_in_sub2"
             def pytest_runtest_teardown(item):
-                assert item.path.stem == "test_in_sub2"
+                assert item.fspath.purebasename == "test_in_sub2"
             """
-        ),
-        encoding="utf-8",
+        )
     )
-    sub1.joinpath("test_in_sub1.py").write_text("def test_1(): pass", encoding="utf-8")
-    sub2.joinpath("test_in_sub2.py").write_text("def test_2(): pass", encoding="utf-8")
-    result = pytester.runpytest("-v", "-s")
+    sub1.join("test_in_sub1.py").write("def test_1(): pass")
+    sub2.join("test_in_sub2.py").write("def test_2(): pass")
+    result = testdir.runpytest("-v", "-s")
     result.assert_outcomes(passed=2)
 
 
-def test_modulecol_roundtrip(pytester: Pytester) -> None:
-    modcol = pytester.getmodulecol("pass", withinit=False)
+def test_modulecol_roundtrip(testdir):
+    modcol = testdir.getmodulecol("pass", withinit=False)
     trail = modcol.nodeid
     newcol = modcol.session.perform_collect([trail], genitems=0)[0]
     assert modcol.name == newcol.name
@@ -1141,14 +932,13 @@ class TestTracebackCutting:
     def test_skip_simple(self):
         with pytest.raises(pytest.skip.Exception) as excinfo:
             pytest.skip("xxx")
-        if sys.version_info >= (3, 11):
-            assert excinfo.traceback[-1].frame.code.raw.co_qualname == "_Skip.__call__"
-        assert excinfo.traceback[-1].ishidden(excinfo)
+        assert excinfo.traceback[-1].frame.code.name == "skip"
+        assert excinfo.traceback[-1].ishidden()
         assert excinfo.traceback[-2].frame.code.name == "test_skip_simple"
-        assert not excinfo.traceback[-2].ishidden(excinfo)
+        assert not excinfo.traceback[-2].ishidden()
 
-    def test_traceback_argsetup(self, pytester: Pytester) -> None:
-        pytester.makeconftest(
+    def test_traceback_argsetup(self, testdir):
+        testdir.makeconftest(
             """
             import pytest
 
@@ -1157,8 +947,8 @@ class TestTracebackCutting:
                 raise ValueError("xyz")
         """
         )
-        p = pytester.makepyfile("def test(hello): pass")
-        result = pytester.runpytest(p)
+        p = testdir.makepyfile("def test(hello): pass")
+        result = testdir.runpytest(p)
         assert result.ret != 0
         out = result.stdout.str()
         assert "xyz" in out
@@ -1166,14 +956,14 @@ class TestTracebackCutting:
         numentries = out.count("_ _ _")  # separator for traceback entries
         assert numentries == 0
 
-        result = pytester.runpytest("--fulltrace", p)
+        result = testdir.runpytest("--fulltrace", p)
         out = result.stdout.str()
         assert "conftest.py:5: ValueError" in out
         numentries = out.count("_ _ _ _")  # separator for traceback entries
         assert numentries > 3
 
-    def test_traceback_error_during_import(self, pytester: Pytester) -> None:
-        pytester.makepyfile(
+    def test_traceback_error_during_import(self, testdir):
+        testdir.makepyfile(
             """
             x = 1
             x = 2
@@ -1181,23 +971,22 @@ class TestTracebackCutting:
             asd
         """
         )
-        result = pytester.runpytest()
+        result = testdir.runpytest()
         assert result.ret != 0
         out = result.stdout.str()
         assert "x = 1" not in out
         assert "x = 2" not in out
         result.stdout.fnmatch_lines([" *asd*", "E*NameError*"])
-        result = pytester.runpytest("--fulltrace")
+        result = testdir.runpytest("--fulltrace")
         out = result.stdout.str()
         assert "x = 1" in out
         assert "x = 2" in out
         result.stdout.fnmatch_lines([">*asd*", "E*NameError*"])
 
-    def test_traceback_filter_error_during_fixture_collection(
-        self, pytester: Pytester
-    ) -> None:
-        """Integration test for issue #995."""
-        pytester.makepyfile(
+    def test_traceback_filter_error_during_fixture_collection(self, testdir):
+        """integration test for issue #995.
+        """
+        testdir.makepyfile(
             """
             import pytest
 
@@ -1215,26 +1004,24 @@ class TestTracebackCutting:
                pass
         """
         )
-        result = pytester.runpytest()
+        result = testdir.runpytest()
         assert result.ret != 0
         out = result.stdout.str()
         assert "INTERNALERROR>" not in out
         result.stdout.fnmatch_lines(["*ValueError: fail me*", "* 1 error in *"])
 
     def test_filter_traceback_generated_code(self) -> None:
-        """Test that filter_traceback() works with the fact that
+        """test that filter_traceback() works with the fact that
         _pytest._code.code.Code.path attribute might return an str object.
-
         In this case, one of the entries on the traceback was produced by
         dynamically generated code.
         See: https://bitbucket.org/pytest-dev/py/issues/71
         This fixes #995.
         """
-        from _pytest._code import filter_traceback
+        from _pytest.python import filter_traceback
 
-        tb = None
         try:
-            ns: dict[str, Any] = {}
+            ns = {}  # type: Dict[str, Any]
             exec("def foo(): raise ValueError", ns)
             ns["foo"]()
         except ValueError:
@@ -1245,23 +1032,21 @@ class TestTracebackCutting:
         assert isinstance(traceback[-1].path, str)
         assert not filter_traceback(traceback[-1])
 
-    def test_filter_traceback_path_no_longer_valid(self, pytester: Pytester) -> None:
-        """Test that filter_traceback() works with the fact that
+    def test_filter_traceback_path_no_longer_valid(self, testdir) -> None:
+        """test that filter_traceback() works with the fact that
         _pytest._code.code.Code.path attribute might return an str object.
-
         In this case, one of the files in the traceback no longer exists.
         This fixes #1133.
         """
-        from _pytest._code import filter_traceback
+        from _pytest.python import filter_traceback
 
-        pytester.syspathinsert()
-        pytester.makepyfile(
+        testdir.syspathinsert()
+        testdir.makepyfile(
             filter_traceback_entry_as_str="""
             def foo():
                 raise ValueError
         """
         )
-        tb = None
         try:
             import filter_traceback_entry_as_str
 
@@ -1270,15 +1055,15 @@ class TestTracebackCutting:
             _, _, tb = sys.exc_info()
 
         assert tb is not None
-        pytester.path.joinpath("filter_traceback_entry_as_str.py").unlink()
+        testdir.tmpdir.join("filter_traceback_entry_as_str.py").remove()
         traceback = _pytest._code.Traceback(tb)
         assert isinstance(traceback[-1].path, str)
         assert filter_traceback(traceback[-1])
 
 
 class TestReportInfo:
-    def test_itemreport_reportinfo(self, pytester: Pytester) -> None:
-        pytester.makeconftest(
+    def test_itemreport_reportinfo(self, testdir):
+        testdir.makeconftest(
             """
             import pytest
             class MyFunction(pytest.Function):
@@ -1289,64 +1074,54 @@ class TestReportInfo:
                     return MyFunction.from_parent(name=name, parent=collector)
         """
         )
-        item = pytester.getitem("def test_func(): pass")
+        item = testdir.getitem("def test_func(): pass")
         item.config.pluginmanager.getplugin("runner")
         assert item.location == ("ABCDE", 42, "custom")
 
-    def test_func_reportinfo(self, pytester: Pytester) -> None:
-        item = pytester.getitem("def test_func(): pass")
-        path, lineno, modpath = item.reportinfo()
-        assert os.fspath(path) == str(item.path)
+    def test_func_reportinfo(self, testdir):
+        item = testdir.getitem("def test_func(): pass")
+        fspath, lineno, modpath = item.reportinfo()
+        assert fspath == item.fspath
         assert lineno == 0
         assert modpath == "test_func"
 
-    def test_class_reportinfo(self, pytester: Pytester) -> None:
-        modcol = pytester.getmodulecol(
+    def test_class_reportinfo(self, testdir):
+        modcol = testdir.getmodulecol(
             """
             # lineno 0
             class TestClass(object):
                 def test_hello(self): pass
         """
         )
-        classcol = pytester.collect_by_name(modcol, "TestClass")
-        assert isinstance(classcol, Class)
-        path, lineno, msg = classcol.reportinfo()
-        assert os.fspath(path) == str(modcol.path)
+        classcol = testdir.collect_by_name(modcol, "TestClass")
+        fspath, lineno, msg = classcol.reportinfo()
+        assert fspath == modcol.fspath
         assert lineno == 1
         assert msg == "TestClass"
 
     @pytest.mark.filterwarnings(
         "ignore:usage of Generator.Function is deprecated, please use pytest.Function instead"
     )
-    def test_reportinfo_with_nasty_getattr(self, pytester: Pytester) -> None:
+    def test_reportinfo_with_nasty_getattr(self, testdir):
         # https://github.com/pytest-dev/pytest/issues/1204
-        modcol = pytester.getmodulecol(
+        modcol = testdir.getmodulecol(
             """
             # lineno 0
-            class TestClass:
+            class TestClass(object):
                 def __getattr__(self, name):
                     return "this is not an int"
 
-                def __class_getattr__(cls, name):
-                    return "this is not an int"
-
-                def intest_foo(self):
-                    pass
-
-                def test_bar(self):
+                def test_foo(self):
                     pass
         """
         )
-        classcol = pytester.collect_by_name(modcol, "TestClass")
-        assert isinstance(classcol, Class)
-        _path, _lineno, _msg = classcol.reportinfo()
-        func = next(iter(classcol.collect()))
-        assert isinstance(func, Function)
-        _path, _lineno, _msg = func.reportinfo()
+        classcol = testdir.collect_by_name(modcol, "TestClass")
+        instance = classcol.collect()[0]
+        fspath, lineno, msg = instance.reportinfo()
 
 
-def test_customized_python_discovery(pytester: Pytester) -> None:
-    pytester.makeini(
+def test_customized_python_discovery(testdir):
+    testdir.makeini(
         """
         [pytest]
         python_files=check_*.py
@@ -1354,7 +1129,7 @@ def test_customized_python_discovery(pytester: Pytester) -> None:
         python_functions=check
     """
     )
-    p = pytester.makepyfile(
+    p = testdir.makepyfile(
         """
         def check_simple():
             pass
@@ -1363,41 +1138,41 @@ def test_customized_python_discovery(pytester: Pytester) -> None:
                 pass
     """
     )
-    p2 = p.with_name(p.name.replace("test", "check"))
-    p.rename(p2)
-    result = pytester.runpytest("--collect-only", "-s")
+    p2 = p.new(basename=p.basename.replace("test", "check"))
+    p.move(p2)
+    result = testdir.runpytest("--collect-only", "-s")
     result.stdout.fnmatch_lines(
         ["*check_customized*", "*check_simple*", "*CheckMyApp*", "*check_meth*"]
     )
 
-    result = pytester.runpytest()
+    result = testdir.runpytest()
     assert result.ret == 0
     result.stdout.fnmatch_lines(["*2 passed*"])
 
 
-def test_customized_python_discovery_functions(pytester: Pytester) -> None:
-    pytester.makeini(
+def test_customized_python_discovery_functions(testdir):
+    testdir.makeini(
         """
         [pytest]
         python_functions=_test
     """
     )
-    pytester.makepyfile(
+    testdir.makepyfile(
         """
         def _test_underscore():
             pass
     """
     )
-    result = pytester.runpytest("--collect-only", "-s")
+    result = testdir.runpytest("--collect-only", "-s")
     result.stdout.fnmatch_lines(["*_test_underscore*"])
 
-    result = pytester.runpytest()
+    result = testdir.runpytest()
     assert result.ret == 0
     result.stdout.fnmatch_lines(["*1 passed*"])
 
 
-def test_unorderable_types(pytester: Pytester) -> None:
-    pytester.makepyfile(
+def test_unorderable_types(testdir):
+    testdir.makepyfile(
         """
         class TestJoinEmpty(object):
             pass
@@ -1410,19 +1185,19 @@ def test_unorderable_types(pytester: Pytester) -> None:
         TestFoo = make_test()
     """
     )
-    result = pytester.runpytest()
+    result = testdir.runpytest()
     result.stdout.no_fnmatch_line("*TypeError*")
     assert result.ret == ExitCode.NO_TESTS_COLLECTED
 
 
-@pytest.mark.filterwarnings("default::pytest.PytestCollectionWarning")
-def test_dont_collect_non_function_callable(pytester: Pytester) -> None:
+@pytest.mark.filterwarnings("default")
+def test_dont_collect_non_function_callable(testdir):
     """Test for issue https://github.com/pytest-dev/pytest/issues/331
 
     In this case an INTERNALERROR occurred trying to report the failure of
     a test like this one because pytest failed to get the source lines.
     """
-    pytester.makepyfile(
+    testdir.makepyfile(
         """
         class Oh(object):
             def __call__(self):
@@ -1434,7 +1209,7 @@ def test_dont_collect_non_function_callable(pytester: Pytester) -> None:
             pass
     """
     )
-    result = pytester.runpytest()
+    result = testdir.runpytest()
     result.stdout.fnmatch_lines(
         [
             "*collected 1 item*",
@@ -1444,21 +1219,21 @@ def test_dont_collect_non_function_callable(pytester: Pytester) -> None:
     )
 
 
-def test_class_injection_does_not_break_collection(pytester: Pytester) -> None:
+def test_class_injection_does_not_break_collection(testdir):
     """Tests whether injection during collection time will terminate testing.
 
     In this case the error should not occur if the TestClass itself
     is modified during collection time, and the original method list
     is still used for collection.
     """
-    pytester.makeconftest(
+    testdir.makeconftest(
         """
         from test_inject import TestClass
         def pytest_generate_tests(metafunc):
             TestClass.changed_var = {}
     """
     )
-    pytester.makepyfile(
+    testdir.makepyfile(
         test_inject='''
          class TestClass(object):
             def test_injection(self):
@@ -1466,7 +1241,7 @@ def test_class_injection_does_not_break_collection(pytester: Pytester) -> None:
                 pass
     '''
     )
-    result = pytester.runpytest()
+    result = testdir.runpytest()
     assert (
         "RuntimeError: dictionary changed size during iteration"
         not in result.stdout.str()
@@ -1474,16 +1249,17 @@ def test_class_injection_does_not_break_collection(pytester: Pytester) -> None:
     result.stdout.fnmatch_lines(["*1 passed*"])
 
 
-def test_syntax_error_with_non_ascii_chars(pytester: Pytester) -> None:
-    """Fix decoding issue while formatting SyntaxErrors during collection (#578)."""
-    pytester.makepyfile("☃")
-    result = pytester.runpytest()
+def test_syntax_error_with_non_ascii_chars(testdir):
+    """Fix decoding issue while formatting SyntaxErrors during collection (#578)
+    """
+    testdir.makepyfile("☃")
+    result = testdir.runpytest()
     result.stdout.fnmatch_lines(["*ERROR collecting*", "*SyntaxError*", "*1 error in*"])
 
 
-def test_collect_error_with_fulltrace(pytester: Pytester) -> None:
-    pytester.makepyfile("assert 0")
-    result = pytester.runpytest("--fulltrace")
+def test_collect_error_with_fulltrace(testdir):
+    testdir.makepyfile("assert 0")
+    result = testdir.runpytest("--fulltrace")
     result.stdout.fnmatch_lines(
         [
             "collected 0 items / 1 error",
@@ -1500,67 +1276,60 @@ def test_collect_error_with_fulltrace(pytester: Pytester) -> None:
     )
 
 
-def test_skip_duplicates_by_default(pytester: Pytester) -> None:
+def test_skip_duplicates_by_default(testdir):
     """Test for issue https://github.com/pytest-dev/pytest/issues/1609 (#1609)
 
     Ignore duplicate directories.
     """
-    a = pytester.mkdir("a")
-    fh = a.joinpath("test_a.py")
-    fh.write_text(
+    a = testdir.mkdir("a")
+    fh = a.join("test_a.py")
+    fh.write(
         textwrap.dedent(
             """\
             import pytest
             def test_real():
                 pass
             """
-        ),
-        encoding="utf-8",
+        )
     )
-    result = pytester.runpytest(str(a), str(a))
+    result = testdir.runpytest(a.strpath, a.strpath)
     result.stdout.fnmatch_lines(["*collected 1 item*"])
 
 
-def test_keep_duplicates(pytester: Pytester) -> None:
+def test_keep_duplicates(testdir):
     """Test for issue https://github.com/pytest-dev/pytest/issues/1609 (#1609)
 
     Use --keep-duplicates to collect tests from duplicate directories.
     """
-    a = pytester.mkdir("a")
-    fh = a.joinpath("test_a.py")
-    fh.write_text(
+    a = testdir.mkdir("a")
+    fh = a.join("test_a.py")
+    fh.write(
         textwrap.dedent(
             """\
             import pytest
             def test_real():
                 pass
             """
-        ),
-        encoding="utf-8",
+        )
     )
-    result = pytester.runpytest("--keep-duplicates", str(a), str(a))
+    result = testdir.runpytest("--keep-duplicates", a.strpath, a.strpath)
     result.stdout.fnmatch_lines(["*collected 2 item*"])
 
 
-def test_package_collection_infinite_recursion(pytester: Pytester) -> None:
-    pytester.copy_example("collect/package_infinite_recursion")
-    result = pytester.runpytest()
+def test_package_collection_infinite_recursion(testdir):
+    testdir.copy_example("collect/package_infinite_recursion")
+    result = testdir.runpytest()
     result.stdout.fnmatch_lines(["*1 passed*"])
 
 
-def test_package_collection_init_given_as_argument(pytester: Pytester) -> None:
-    """Regression test for #3749, #8976, #9263, #9313.
-
-    Specifying an __init__.py file directly should collect only the __init__.py
-    Module, not the entire package.
-    """
-    p = pytester.copy_example("collect/package_init_given_as_arg")
-    items, _hookrecorder = pytester.inline_genitems(p / "pkg" / "__init__.py")
-    assert len(items) == 1
-    assert items[0].name == "test_init"
+def test_package_collection_init_given_as_argument(testdir):
+    """Regression test for #3749"""
+    p = testdir.copy_example("collect/package_init_given_as_arg")
+    result = testdir.runpytest(p / "pkg" / "__init__.py")
+    result.stdout.fnmatch_lines(["*1 passed*"])
 
 
-def test_package_with_modules(pytester: Pytester) -> None:
+def test_package_with_modules(testdir):
     """
     .
     └── root
@@ -1575,39 +1344,32 @@ def test_package_with_modules(pytester: Pytester) -> None:
                 └── test_in_sub2.py
 
     """
-    root = pytester.mkpydir("root")
-    sub1 = root.joinpath("sub1")
-    sub1_test = sub1.joinpath("sub1_1")
-    sub1_test.mkdir(parents=True)
-    for d in (sub1, sub1_test):
-        d.joinpath("__init__.py").touch()
+    root = testdir.mkpydir("root")
+    sub1 = root.mkdir("sub1")
+    sub1.ensure("__init__.py")
+    sub1_test = sub1.mkdir("sub1_1")
+    sub1_test.ensure("__init__.py")
+    sub2 = root.mkdir("sub2")
+    sub2_test = sub2.mkdir("sub2")
 
-    sub2 = root.joinpath("sub2")
-    sub2_test = sub2.joinpath("test")
-    sub2_test.mkdir(parents=True)
-
-    sub1_test.joinpath("test_in_sub1.py").write_text(
-        "def test_1(): pass", encoding="utf-8"
-    )
-    sub2_test.joinpath("test_in_sub2.py").write_text(
-        "def test_2(): pass", encoding="utf-8"
-    )
+    sub1_test.join("test_in_sub1.py").write("def test_1(): pass")
+    sub2_test.join("test_in_sub2.py").write("def test_2(): pass")
 
     # Execute from .
-    result = pytester.runpytest("-v", "-s")
+    result = testdir.runpytest("-v", "-s")
     result.assert_outcomes(passed=2)
 
     # Execute from . with one argument "root"
-    result = pytester.runpytest("-v", "-s", "root")
+    result = testdir.runpytest("-v", "-s", "root")
     result.assert_outcomes(passed=2)
 
     # Chdir into package's root and execute with no args
-    os.chdir(root)
-    result = pytester.runpytest("-v", "-s")
+    root.chdir()
+    result = testdir.runpytest("-v", "-s")
     result.assert_outcomes(passed=2)
 
 
-def test_package_ordering(pytester: Pytester) -> None:
+def test_package_ordering(testdir):
     """
     .
     └── root
@@ -1621,131 +1383,22 @@ def test_package_ordering(pytester: Pytester) -> None:
                 └── test_sub2.py
 
     """
-    pytester.makeini(
+    testdir.makeini(
         """
         [pytest]
         python_files=*.py
     """
     )
-    root = pytester.mkpydir("root")
-    sub1 = root.joinpath("sub1")
-    sub1.mkdir()
-    sub1.joinpath("__init__.py").touch()
-    sub2 = root.joinpath("sub2")
-    sub2_test = sub2.joinpath("test")
-    sub2_test.mkdir(parents=True)
+    root = testdir.mkpydir("root")
+    sub1 = root.mkdir("sub1")
+    sub1.ensure("__init__.py")
+    sub2 = root.mkdir("sub2")
+    sub2_test = sub2.mkdir("sub2")
 
-    root.joinpath("Test_root.py").write_text("def test_1(): pass", encoding="utf-8")
-    sub1.joinpath("Test_sub1.py").write_text("def test_2(): pass", encoding="utf-8")
-    sub2_test.joinpath("test_sub2.py").write_text(
-        "def test_3(): pass", encoding="utf-8"
-    )
+    root.join("Test_root.py").write("def test_1(): pass")
+    sub1.join("Test_sub1.py").write("def test_2(): pass")
+    sub2_test.join("test_sub2.py").write("def test_3(): pass")
 
     # Execute from .
-    result = pytester.runpytest("-v", "-s")
+    result = testdir.runpytest("-v", "-s")
     result.assert_outcomes(passed=3)
-
-
-def test_collection_hierarchy(pytester: Pytester) -> None:
-    """A general test checking that a filesystem hierarchy is collected as
-    expected in various scenarios.
-
-    top/
-    ├── aaa
-    │   ├── pkg
-    │   │   ├── __init__.py
-    │   │   └── test_pkg.py
-    │   └── test_aaa.py
-    ├── test_a.py
-    ├── test_b
-    │   ├── __init__.py
-    │   └── test_b.py
-    ├── test_c.py
-    └── zzz
-        ├── dir
-        │   └── test_dir.py
-        ├── __init__.py
-        └── test_zzz.py
-    """
-    pytester.makepyfile(
-        **{
-            "top/aaa/test_aaa.py": "def test_it(): pass",
-            "top/aaa/pkg/__init__.py": "",
-            "top/aaa/pkg/test_pkg.py": "def test_it(): pass",
-            "top/test_a.py": "def test_it(): pass",
-            "top/test_b/__init__.py": "",
-            "top/test_b/test_b.py": "def test_it(): pass",
-            "top/test_c.py": "def test_it(): pass",
-            "top/zzz/__init__.py": "",
-            "top/zzz/test_zzz.py": "def test_it(): pass",
-            "top/zzz/dir/test_dir.py": "def test_it(): pass",
-        }
-    )
-
-    full = [
-        "<Dir test_collection_hierarchy*>",
-        "  <Dir top>",
-        "    <Dir aaa>",
-        "      <Package pkg>",
-        "        <Module test_pkg.py>",
-        "          <Function test_it>",
-        "      <Module test_aaa.py>",
-        "        <Function test_it>",
-        "    <Module test_a.py>",
-        "      <Function test_it>",
-        "    <Package test_b>",
-        "      <Module test_b.py>",
-        "        <Function test_it>",
-        "    <Module test_c.py>",
-        "      <Function test_it>",
-        "    <Package zzz>",
-        "      <Dir dir>",
-        "        <Module test_dir.py>",
-        "          <Function test_it>",
-        "      <Module test_zzz.py>",
-        "        <Function test_it>",
-    ]
-    result = pytester.runpytest("--collect-only")
-    result.stdout.fnmatch_lines(full, consecutive=True)
-    result = pytester.runpytest("top", "--collect-only")
-    result.stdout.fnmatch_lines(full, consecutive=True)
-    result = pytester.runpytest("top", "top", "--collect-only")
-    result.stdout.fnmatch_lines(full, consecutive=True)
-
-    result = pytester.runpytest(
-        "top/aaa", "top/aaa/pkg", "--collect-only", "--keep-duplicates"
-    )
-    result.stdout.fnmatch_lines(
-        [
-            "<Dir test_collection_hierarchy*>",
-            "  <Dir top>",
-            "    <Dir aaa>",
-            "      <Package pkg>",
-            "        <Module test_pkg.py>",
-            "          <Function test_it>",
-            "      <Module test_aaa.py>",
-            "        <Function test_it>",
-            "      <Package pkg>",
-            "        <Module test_pkg.py>",
-            "          <Function test_it>",
-        ],
-        consecutive=True,
-    )
-
-    result = pytester.runpytest(
-        "top/aaa/pkg", "top/aaa", "--collect-only", "--keep-duplicates"
-    )
-    result.stdout.fnmatch_lines(
-        [
-            "<Dir test_collection_hierarchy*>",
-            "  <Dir top>",
-            "    <Dir aaa>",
-            "      <Package pkg>",
-            "        <Module test_pkg.py>",
-            "          <Function test_it>",
-            "          <Function test_it>",
-            "      <Module test_aaa.py>",
-            "        <Function test_it>",
-        ],
-        consecutive=True,
-    )

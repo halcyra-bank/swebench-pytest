@@ -1,14 +1,14 @@
-# mypy: allow-untyped-defs
-"""Test correct setup/teardowns at module, class, and instance level."""
+"""
+ test correct setup/teardowns at
+ module, class, and instance level
+"""
+from typing import List
 
-from __future__ import annotations
-
-from _pytest.pytester import Pytester
 import pytest
 
 
-def test_module_and_function_setup(pytester: Pytester) -> None:
-    reprec = pytester.inline_runsource(
+def test_module_and_function_setup(testdir):
+    reprec = testdir.inline_runsource(
         """
         modlevel = []
         def setup_module(module):
@@ -40,8 +40,8 @@ def test_module_and_function_setup(pytester: Pytester) -> None:
     assert rep.passed
 
 
-def test_module_setup_failure_no_teardown(pytester: Pytester) -> None:
-    reprec = pytester.inline_runsource(
+def test_module_setup_failure_no_teardown(testdir):
+    reprec = testdir.inline_runsource(
         """
         values = []
         def setup_module(module):
@@ -60,8 +60,8 @@ def test_module_setup_failure_no_teardown(pytester: Pytester) -> None:
     assert calls[0].item.module.values == [1]
 
 
-def test_setup_function_failure_no_teardown(pytester: Pytester) -> None:
-    reprec = pytester.inline_runsource(
+def test_setup_function_failure_no_teardown(testdir):
+    reprec = testdir.inline_runsource(
         """
         modlevel = []
         def setup_function(function):
@@ -79,8 +79,8 @@ def test_setup_function_failure_no_teardown(pytester: Pytester) -> None:
     assert calls[0].item.module.modlevel == [1]
 
 
-def test_class_setup(pytester: Pytester) -> None:
-    reprec = pytester.inline_runsource(
+def test_class_setup(testdir):
+    reprec = testdir.inline_runsource(
         """
         class TestSimpleClassSetup(object):
             clslevel = []
@@ -105,8 +105,8 @@ def test_class_setup(pytester: Pytester) -> None:
     reprec.assertoutcome(passed=1 + 2 + 1)
 
 
-def test_class_setup_failure_no_teardown(pytester: Pytester) -> None:
-    reprec = pytester.inline_runsource(
+def test_class_setup_failure_no_teardown(testdir):
+    reprec = testdir.inline_runsource(
         """
         class TestSimpleClassSetup(object):
             clslevel = []
@@ -126,8 +126,8 @@ def test_class_setup_failure_no_teardown(pytester: Pytester) -> None:
     reprec.assertoutcome(failed=1, passed=1)
 
 
-def test_method_setup(pytester: Pytester) -> None:
-    reprec = pytester.inline_runsource(
+def test_method_setup(testdir):
+    reprec = testdir.inline_runsource(
         """
         class TestSetupMethod(object):
             def setup_method(self, meth):
@@ -145,8 +145,8 @@ def test_method_setup(pytester: Pytester) -> None:
     reprec.assertoutcome(passed=2)
 
 
-def test_method_setup_failure_no_teardown(pytester: Pytester) -> None:
-    reprec = pytester.inline_runsource(
+def test_method_setup_failure_no_teardown(testdir):
+    reprec = testdir.inline_runsource(
         """
         class TestMethodSetup(object):
             clslevel = []
@@ -167,8 +167,8 @@ def test_method_setup_failure_no_teardown(pytester: Pytester) -> None:
     reprec.assertoutcome(failed=1, passed=1)
 
 
-def test_method_setup_uses_fresh_instances(pytester: Pytester) -> None:
-    reprec = pytester.inline_runsource(
+def test_method_setup_uses_fresh_instances(testdir):
+    reprec = testdir.inline_runsource(
         """
         class TestSelfState1(object):
             memory = []
@@ -182,8 +182,8 @@ def test_method_setup_uses_fresh_instances(pytester: Pytester) -> None:
     reprec.assertoutcome(passed=2, failed=0)
 
 
-def test_setup_that_skips_calledagain(pytester: Pytester) -> None:
-    p = pytester.makepyfile(
+def test_setup_that_skips_calledagain(testdir):
+    p = testdir.makepyfile(
         """
         import pytest
         def setup_module(mod):
@@ -194,12 +194,12 @@ def test_setup_that_skips_calledagain(pytester: Pytester) -> None:
             pass
     """
     )
-    reprec = pytester.inline_run(p)
+    reprec = testdir.inline_run(p)
     reprec.assertoutcome(skipped=2)
 
 
-def test_setup_fails_again_on_all_tests(pytester: Pytester) -> None:
-    p = pytester.makepyfile(
+def test_setup_fails_again_on_all_tests(testdir):
+    p = testdir.makepyfile(
         """
         import pytest
         def setup_module(mod):
@@ -210,12 +210,12 @@ def test_setup_fails_again_on_all_tests(pytester: Pytester) -> None:
             pass
     """
     )
-    reprec = pytester.inline_run(p)
+    reprec = testdir.inline_run(p)
     reprec.assertoutcome(failed=2)
 
 
-def test_setup_funcarg_setup_when_outer_scope_fails(pytester: Pytester) -> None:
-    p = pytester.makepyfile(
+def test_setup_funcarg_setup_when_outer_scope_fails(testdir):
+    p = testdir.makepyfile(
         """
         import pytest
         def setup_module(mod):
@@ -229,7 +229,7 @@ def test_setup_funcarg_setup_when_outer_scope_fails(pytester: Pytester) -> None:
             pass
     """
     )
-    result = pytester.runpytest(p)
+    result = testdir.runpytest(p)
     result.stdout.fnmatch_lines(
         [
             "*function1*",
@@ -244,19 +244,17 @@ def test_setup_funcarg_setup_when_outer_scope_fails(pytester: Pytester) -> None:
 
 @pytest.mark.parametrize("arg", ["", "arg"])
 def test_setup_teardown_function_level_with_optional_argument(
-    pytester: Pytester,
-    monkeypatch,
-    arg: str,
+    testdir, monkeypatch, arg: str,
 ) -> None:
-    """Parameter to setup/teardown xunit-style functions parameter is now optional (#1728)."""
+    """parameter to setup/teardown xunit-style functions parameter is now optional (#1728)."""
     import sys
 
-    trace_setups_teardowns: list[str] = []
+    trace_setups_teardowns = []  # type: List[str]
     monkeypatch.setattr(
         sys, "trace_setups_teardowns", trace_setups_teardowns, raising=False
     )
-    p = pytester.makepyfile(
-        f"""
+    p = testdir.makepyfile(
+        """
         import pytest
         import sys
 
@@ -277,9 +275,11 @@ def test_setup_teardown_function_level_with_optional_argument(
 
             def test_method_1(self): pass
             def test_method_2(self): pass
-    """
+    """.format(
+            arg=arg
+        )
     )
-    result = pytester.inline_run(p)
+    result = testdir.inline_run(p)
     result.assertoutcome(passed=4)
 
     expected = [

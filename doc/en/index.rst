@@ -1,55 +1,15 @@
+:orphan:
+
 .. _features:
-
-.. sidebar:: **Next Open Trainings and Events**
-
-    - `pytest development sprint <https://github.com/pytest-dev/sprint>`_, **July 20th -- 24th**, Klaus (AT), sign-up open until June 15th
-    - `Professional Testing with Python <https://python-academy.com/courses/python_course_testing.html>`_, via `Python Academy <https://www.python-academy.com/>`_ (3 day in-depth training), **March 9th -- 11th 2027**, Leipzig (DE) / Remote
-
-    Also see :doc:`previous talks and blogposts <talks>`
 
 pytest: helps you write better programs
 =======================================
 
-.. toctree::
-    :hidden:
 
-    getting-started
-    how-to/index
-    reference/index
-    explanation/index
-    example/index
+The ``pytest`` framework makes it easy to write small tests, yet
+scales to support complex functional testing for applications and libraries.
 
-.. toctree::
-    :caption: About the project
-    :hidden:
-
-    changelog
-    contributing
-    backwards-compatibility
-    sponsor
-    tidelift
-    license
-    contact
-
-.. toctree::
-    :caption: Useful links
-    :hidden:
-
-    pytest @ PyPI <https://pypi.org/project/pytest/>
-    pytest @ GitHub <https://github.com/pytest-dev/pytest/>
-    Issue Tracker <https://github.com/pytest-dev/pytest/issues>
-    PDF Documentation <https://media.readthedocs.org/pdf/pytest/latest/pytest.pdf>
-
-.. module:: pytest
-
-The ``pytest`` framework makes it easy to write small, readable tests, and can
-scale to support complex functional testing for applications and libraries.
-
-
-**PyPI package name**: :pypi:`pytest`
-
-A quick example
----------------
+An example of a simple test:
 
 .. code-block:: python
 
@@ -68,8 +28,9 @@ To execute it:
 
     $ pytest
     =========================== test session starts ============================
-    platform linux -- Python 3.x.y, pytest-9.x.y, pluggy-1.x.y
-    rootdir: /home/sweet/project
+    platform linux -- Python 3.x.y, pytest-6.x.y, py-1.x.y, pluggy-0.x.y
+    cachedir: $PYTHON_PREFIX/.pytest_cache
+    rootdir: $REGENDOC_TMPDIR
     collected 1 item
 
     test_sample.py F                                                     [100%]
@@ -88,32 +49,29 @@ To execute it:
     ============================ 1 failed in 0.12s =============================
 
 Due to ``pytest``'s detailed assertion introspection, only plain ``assert`` statements are used.
-See :ref:`Get started <getstarted>` for a basic introduction to using pytest.
+See :ref:`Getting Started <getstarted>` for more examples.
 
 
 Features
 --------
 
-- Detailed info on failing :ref:`assert statements <assert>` (no need to remember ``self.assert*`` names)
+- Detailed info on failing :ref:`assert statements <assert>` (no need to remember ``self.assert*`` names);
 
-- :ref:`Auto-discovery <test discovery>` of test modules and functions
+- :ref:`Auto-discovery <test discovery>` of test modules and functions;
 
-- :ref:`Modular fixtures <fixture>` for managing small or parametrized long-lived test resources
+- :ref:`Modular fixtures <fixture>` for managing small or parametrized long-lived test resources;
 
-- Can run :ref:`unittest <unittest>` (including trial) test suites out of the box
+- Can run :ref:`unittest <unittest>` (including trial) and :ref:`nose <noseintegration>` test suites out of the box;
 
-- Python 3.10+ or PyPy 3
+- Python 3.5+ and PyPy 3;
 
-- Rich plugin architecture, with over 1300+ :ref:`external plugins <plugin-list>` and thriving community
+- Rich plugin architecture, with over 315+ `external plugins <http://plugincompat.herokuapp.com>`_ and thriving community;
 
 
 Documentation
 -------------
 
-* :ref:`Get started <get-started>` - install pytest and grasp its basics in just twenty minutes
-* :ref:`How-to guides <how-to>` - step-by-step guides, covering a vast range of use-cases and needs
-* :ref:`Reference guides <reference>` - includes the complete pytest API reference, lists of plugins and more
-* :ref:`Explanation <explanation>` - background, discussion of key topics, answers to higher-level questions
+Please see :ref:`Contents <toc>` for full documentation, including installation, tutorials and PDF documents.
 
 
 Bugs/Requests
@@ -122,11 +80,16 @@ Bugs/Requests
 Please use the `GitHub issue tracker <https://github.com/pytest-dev/pytest/issues>`_ to submit bugs or request features.
 
 
+Changelog
+---------
+
+Consult the :ref:`Changelog <changelog>` page for fixes and enhancements of each version.
+
 Support pytest
 --------------
 
 `Open Collective`_ is an online funding platform for open and transparent communities.
-It provides tools to raise money and share your finances in full transparency.
+It provide tools to raise money and share your finances in full transparency.
 
 It is the platform of choice for individuals and companies that want to make one-time or
 monthly donations directly to the project.
@@ -149,6 +112,18 @@ Save time, reduce risk, and improve code health, while paying the maintainers of
 `Learn more. <https://tidelift.com/subscription/pkg/pypi-pytest?utm_source=pypi-pytest&utm_medium=referral&utm_campaign=enterprise&utm_term=repo>`_
 
 Security
-~~~~~~~~
+^^^^^^^^
 
-If you have found an issue that you believe is a security vulnerability, please do not create an issue -- instead, report it via a `new security advisory <https://github.com/pytest-dev/pytest/security/advisories/new>`__.
+pytest has never been associated with a security vulnerability, but in any case, to report a
+security vulnerability please use the `Tidelift security contact <https://tidelift.com/security>`_.
+Tidelift will coordinate the fix and disclosure.
+
+
+License
+-------
+
+Copyright Holger Krekel and others, 2004-2020.
+
+Distributed under the terms of the `MIT`_ license, pytest is free and open source software.
+
+.. _`MIT`: https://github.com/pytest-dev/pytest/blob/master/LICENSE

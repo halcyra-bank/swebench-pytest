@@ -1,144 +1,122 @@
-# mypy: allow-untyped-defs
-"""Report test results in JUnit-XML format, for use with Jenkins and build
-integration servers.
+"""
+    report test results in JUnit-XML format,
+    for use with Jenkins and build integration servers.
+
 
 Based on initial code from Ross Lawley.
 
-Output conforms to
-https://github.com/jenkinsci/xunit-plugin/blob/master/src/main/resources/org/jenkinsci/plugins/xunit/types/model/xsd/junit-10.xsd
+Output conforms to https://github.com/jenkinsci/xunit-plugin/blob/master/
+src/main/resources/org/jenkinsci/plugins/xunit/types/model/xsd/junit-10.xsd
 """
-
-from __future__ import annotations
-
-from collections.abc import Callable
 import functools
 import os
 import platform
 import re
-from typing import Literal
-import xml.etree.ElementTree as ET
+import sys
+from datetime import datetime
+from typing import Callable
+from typing import Dict
+from typing import List
+from typing import Match
+from typing import Optional
+from typing import Tuple
+from typing import Union
 
+import py
+
+import pytest
+from _pytest import deprecated
 from _pytest import nodes
 from _pytest import timing
 from _pytest._code.code import ExceptionRepr
-from _pytest._code.code import ReprFileLocation
-from _pytest.compat import assert_never
+from _pytest.compat import TYPE_CHECKING
 from _pytest.config import Config
 from _pytest.config import filename_arg
 from _pytest.config.argparsing import Parser
 from _pytest.fixtures import FixtureRequest
-from _pytest.nodeid import coerce_node_id
-from _pytest.nodeid import NodeId
-from _pytest.reports import BaseReport
-from _pytest.reports import CollectReport
 from _pytest.reports import TestReport
-from _pytest.stash import StashKey
+from _pytest.store import StoreKey
 from _pytest.terminal import TerminalReporter
-import pytest
+from _pytest.warnings import _issue_warning_captured
+
+if TYPE_CHECKING:
+    from typing import Type
 
 
-xml_key = StashKey["LogXML"]()
-
-_JunitLogging = Literal["no", "log", "system-out", "system-err", "out-err", "all"]
-_JunitDurationReport = Literal["total", "call"]
-_JunitFamily = Literal["legacy", "xunit1", "xunit2"]
+xml_key = StoreKey["LogXML"]()
 
 
-def bin_xml_escape(arg: object) -> str:
-    r"""Visually escape invalid XML characters.
+class Junit(py.xml.Namespace):
+    pass
 
-    For example, transforms
-        'hello\aworld\b'
-    into
-        'hello#x07world#x08'
-    Note that the #xABs are *not* XML escapes - missing the ampersand &#xAB.
-    The idea is to escape visually for the user rather than for XML itself.
-    """
 
-    def repl(matchobj: re.Match[str]) -> str:
+# We need to get the subset of the invalid unicode ranges according to
+# XML 1.0 which are valid in this python build.  Hence we calculate
+# this dynamically instead of hardcoding it.  The spec range of valid
+# chars is: Char ::= #x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD]
+#                    | [#x10000-#x10FFFF]
+_legal_chars = (0x09, 0x0A, 0x0D)
+_legal_ranges = ((0x20, 0x7E), (0x80, 0xD7FF), (0xE000, 0xFFFD), (0x10000, 0x10FFFF))
+_legal_xml_re = [
+    "{}-{}".format(chr(low), chr(high))
+    for (low, high) in _legal_ranges
+    if low < sys.maxunicode
+]
+_legal_xml_re = [chr(x) for x in _legal_chars] + _legal_xml_re
+illegal_xml_re = re.compile("[^%s]" % "".join(_legal_xml_re))
+del _legal_chars
+del _legal_ranges
+del _legal_xml_re
+
+_py_ext_re = re.compile(r"\.py$")
+
+
+def bin_xml_escape(arg: object) -> py.xml.raw:
+    def repl(matchobj: Match[str]) -> str:
         i = ord(matchobj.group())
         if i <= 0xFF:
-            return f"#x{i:02X}"
+            return "#x%02X" % i
         else:
-            return f"#x{i:04X}"
+            return "#x%04X" % i
 
-    # The spec range of valid chars is:
-    # Char ::= #x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]
-    # For an unknown(?) reason, we disallow #x7F (DEL) as well.
-    illegal_xml_re = "[^\u0009\u000a\u000d\u0020-\u007e\u0080-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]"
-    return re.sub(illegal_xml_re, repl, str(arg))
-
-
-# Budget for the ``message`` attribute of <failure> and <error> elements.
-# The full report is always written as the element text.
-MESSAGE_ATTR_BUDGET = 500
-
-
-def shorten_message(msg: str, budget: int = MESSAGE_ATTR_BUDGET) -> str:
-    """Shorten ``msg`` for use in a ``message`` attribute.
-
-    Whole lines are kept while they fit in ``budget`` characters; a first
-    line that is longer than ``budget`` on its own is cut. If anything was
-    dropped, a final line points readers to the element text, which holds
-    the full report.
-    """
-    lines = msg.splitlines() or [""]
-    kept: list[str] = []
-    size = 0
-    for line in lines:
-        if kept and size + len(line) + 1 > budget:
-            break
-        kept.append(line)
-        size += len(line) + 1
-    shortened = "\n".join(kept)
-    first_line_cut = len(shortened) > budget
-    if first_line_cut:
-        shortened = shortened[:budget] + "..."
-    remaining = len(lines) - len(kept)
-    if remaining:
-        note = f"+{remaining} more line{'s' if remaining > 1 else ''}"
-    elif first_line_cut:
-        note = "truncated"
-    else:
-        return msg
-    return f"{shortened}\n[{note}; full report in element text]"
+    return py.xml.raw(illegal_xml_re.sub(repl, py.xml.escape(str(arg))))
 
 
 def merge_family(left, right) -> None:
     result = {}
     for kl, vl in left.items():
-        for vr in right.values():
+        for kr, vr in right.items():
             if not isinstance(vl, list):
                 raise TypeError(type(vl))
             result[kl] = vl + vr
     left.update(result)
 
 
-families = {  # pylint: disable=dict-init-mutate
-    "_base": {"testcase": ["classname", "name"]},
-    "_base_legacy": {"testcase": ["file", "line", "url"]},
-}
-# xUnit 1.x inherits legacy attributes.
+families = {}
+families["_base"] = {"testcase": ["classname", "name"]}
+families["_base_legacy"] = {"testcase": ["file", "line", "url"]}
+
+# xUnit 1.x inherits legacy attributes
 families["xunit1"] = families["_base"].copy()
 merge_family(families["xunit1"], families["_base_legacy"])
 
-# xUnit 2.x uses strict base attributes.
+# xUnit 2.x uses strict base attributes
 families["xunit2"] = families["_base"]
 
 
 class _NodeReporter:
-    def __init__(self, node_id: NodeId, xml: LogXML) -> None:
-        self.id = node_id
+    def __init__(self, nodeid: Union[str, TestReport], xml: "LogXML") -> None:
+        self.id = nodeid
         self.xml = xml
         self.add_stats = self.xml.add_stats
         self.family = self.xml.family
-        self.duration = 0.0
-        self.properties: list[tuple[str, str]] = []
-        self.nodes: list[ET.Element] = []
-        self.attrs: dict[str, str] = {}
+        self.duration = 0
+        self.properties = []  # type: List[Tuple[str, py.xml.raw]]
+        self.nodes = []  # type: List[py.xml.Tag]
+        self.attrs = {}  # type: Dict[str, Union[str, py.xml.raw]]
 
-    def append(self, node: ET.Element) -> None:
-        self.xml.add_stats(node.tag)
+    def append(self, node: py.xml.Tag) -> None:
+        self.xml.add_stats(type(node).__name__)
         self.nodes.append(node)
 
     def add_property(self, name: str, value: object) -> None:
@@ -147,58 +125,58 @@ class _NodeReporter:
     def add_attribute(self, name: str, value: object) -> None:
         self.attrs[str(name)] = bin_xml_escape(value)
 
-    def make_properties_node(self) -> ET.Element | None:
-        """Return a Junit node containing custom properties, if any."""
+    def make_properties_node(self) -> Union[py.xml.Tag, str]:
+        """Return a Junit node containing custom properties, if any.
+        """
         if self.properties:
-            properties = ET.Element("properties")
-            for name, value in self.properties:
-                properties.append(ET.Element("property", name=name, value=value))
-            return properties
-        return None
+            return Junit.properties(
+                [
+                    Junit.property(name=name, value=value)
+                    for name, value in self.properties
+                ]
+            )
+        return ""
 
-    def record_testreport(self, testreport: TestReport | CollectReport) -> None:
+    def record_testreport(self, testreport: TestReport) -> None:
         names = mangle_test_address(testreport.nodeid)
         existing_attrs = self.attrs
         classnames = names[:-1]
         if self.xml.prefix:
             classnames.insert(0, self.xml.prefix)
-        location = testreport.location
-        assert location is not None
-        attrs: dict[str, str] = {
+        attrs = {
             "classname": ".".join(classnames),
             "name": bin_xml_escape(names[-1]),
-            "file": location[0].replace(os.sep, nodes.SEP),
-        }
-        if location[1] is not None:
-            attrs["line"] = str(location[1])
+            "file": testreport.location[0],
+        }  # type: Dict[str, Union[str, py.xml.raw]]
+        if testreport.location[1] is not None:
+            attrs["line"] = str(testreport.location[1])
         if hasattr(testreport, "url"):
             attrs["url"] = testreport.url
         self.attrs = attrs
-        self.attrs.update(existing_attrs)  # Restore any user-defined attributes.
+        self.attrs.update(existing_attrs)  # restore any user-defined attributes
 
-        # Preserve legacy testcase behavior.
+        # Preserve legacy testcase behavior
         if self.family == "xunit1":
             return
 
         # Filter out attributes not permitted by this test family.
         # Including custom attributes because they are not valid here.
         temp_attrs = {}
-        for key in self.attrs:
+        for key in self.attrs.keys():
             if key in families[self.family]["testcase"]:
                 temp_attrs[key] = self.attrs[key]
         self.attrs = temp_attrs
 
-    def to_xml(self) -> ET.Element:
-        testcase = ET.Element("testcase", self.attrs, time=f"{self.duration:.3f}")
-        properties = self.make_properties_node()
-        if properties is not None:
-            testcase.append(properties)
-        testcase.extend(self.nodes)
+    def to_xml(self) -> py.xml.Tag:
+        testcase = Junit.testcase(time="%.3f" % self.duration, **self.attrs)
+        testcase.append(self.make_properties_node())
+        for node in self.nodes:
+            testcase.append(node)
         return testcase
 
-    def _add_simple(self, tag: str, message: str, data: str | None = None) -> None:
-        node = ET.Element(tag, message=message)
-        node.text = bin_xml_escape(data)
+    def _add_simple(self, kind: "Type[py.xml.Tag]", message: str, data=None) -> None:
+        data = bin_xml_escape(data)
+        node = kind(data, message=message)
         self.append(node)
 
     def write_captured_output(self, report: TestReport) -> None:
@@ -228,9 +206,8 @@ class _NodeReporter:
         return "\n".join([header.center(80, "-"), content, ""])
 
     def _write_content(self, report: TestReport, content: str, jheader: str) -> None:
-        tag = ET.Element(jheader)
-        tag.text = bin_xml_escape(content)
-        self.append(tag)
+        tag = getattr(Junit, jheader)
+        self.append(tag(bin_xml_escape(content)))
 
     def append_pass(self, report: TestReport) -> None:
         self.add_stats("passed")
@@ -238,82 +215,88 @@ class _NodeReporter:
     def append_failure(self, report: TestReport) -> None:
         # msg = str(report.longrepr.reprtraceback.extraline)
         if hasattr(report, "wasxfail"):
-            self._add_simple("skipped", "xfail-marked test passes unexpectedly")
+            self._add_simple(Junit.skipped, "xfail-marked test passes unexpectedly")
         else:
             assert report.longrepr is not None
-            reprcrash: ReprFileLocation | None = getattr(
-                report.longrepr, "reprcrash", None
-            )
-            if reprcrash is not None:
-                message = reprcrash.message
+            if getattr(report.longrepr, "reprcrash", None) is not None:
+                message = report.longrepr.reprcrash.message
             else:
                 message = str(report.longrepr)
-            message = bin_xml_escape(shorten_message(message))
-            self._add_simple("failure", message, str(report.longrepr))
+            message = bin_xml_escape(message)
+            fail = Junit.failure(message=message)
+            fail.append(bin_xml_escape(report.longrepr))
+            self.append(fail)
 
-    def append_collect_error(self, report: CollectReport) -> None:
+    def append_collect_error(self, report: TestReport) -> None:
         # msg = str(report.longrepr.reprtraceback.extraline)
         assert report.longrepr is not None
-        self._add_simple("error", "collection failure", str(report.longrepr))
+        self.append(
+            Junit.error(bin_xml_escape(report.longrepr), message="collection failure")
+        )
 
-    def append_collect_skipped(self, report: CollectReport) -> None:
-        self._add_simple("skipped", "collection skipped", str(report.longrepr))
+    def append_collect_skipped(self, report: TestReport) -> None:
+        self._add_simple(Junit.skipped, "collection skipped", report.longrepr)
 
     def append_error(self, report: TestReport) -> None:
         assert report.longrepr is not None
-        reprcrash: ReprFileLocation | None = getattr(report.longrepr, "reprcrash", None)
-        if reprcrash is not None:
-            reason = reprcrash.message
+        if getattr(report.longrepr, "reprcrash", None) is not None:
+            reason = report.longrepr.reprcrash.message
         else:
             reason = str(report.longrepr)
 
         if report.when == "teardown":
-            msg = f'failed on teardown with "{reason}"'
+            msg = 'failed on teardown with "{}"'.format(reason)
         else:
-            msg = f'failed on setup with "{reason}"'
-        self._add_simple(
-            "error", bin_xml_escape(shorten_message(msg)), str(report.longrepr)
-        )
+            msg = 'failed on setup with "{}"'.format(reason)
+        self._add_simple(Junit.error, msg, report.longrepr)
 
     def append_skipped(self, report: TestReport) -> None:
         if hasattr(report, "wasxfail"):
             xfailreason = report.wasxfail
-            xfailreason = xfailreason.removeprefix("reason: ")
-            xfailreason = bin_xml_escape(xfailreason)
-            skipped = ET.Element("skipped", type="pytest.xfail", message=xfailreason)
-            self.append(skipped)
-        else:
-            assert isinstance(report.longrepr, tuple)
-            filename, lineno, skipreason = report.longrepr
-            skipreason = skipreason.removeprefix("Skipped: ")
-            details = f"{filename}:{lineno}: {skipreason}"
-
-            skipped = ET.Element(
-                "skipped", type="pytest.skip", message=bin_xml_escape(skipreason)
+            if xfailreason.startswith("reason: "):
+                xfailreason = xfailreason[8:]
+            self.append(
+                Junit.skipped(
+                    "", type="pytest.xfail", message=bin_xml_escape(xfailreason)
+                )
             )
-            skipped.text = bin_xml_escape(details)
-            self.append(skipped)
+        else:
+            assert report.longrepr is not None
+            filename, lineno, skipreason = report.longrepr
+            if skipreason.startswith("Skipped: "):
+                skipreason = skipreason[9:]
+            details = "{}:{}: {}".format(filename, lineno, skipreason)
+
+            self.append(
+                Junit.skipped(
+                    bin_xml_escape(details),
+                    type="pytest.skip",
+                    message=bin_xml_escape(skipreason),
+                )
+            )
             self.write_captured_output(report)
 
     def finalize(self) -> None:
-        data = self.to_xml()
+        data = self.to_xml().unicode(indent=0)
         self.__dict__.clear()
-        # Type ignored because mypy doesn't like overriding a method.
+        # Type ignored becuase mypy doesn't like overriding a method.
         # Also the return value doesn't match...
-        self.to_xml = lambda: data  # type: ignore[method-assign]
+        self.to_xml = lambda: py.xml.raw(data)  # type: ignore
 
 
 def _warn_incompatibility_with_xunit2(
     request: FixtureRequest, fixture_name: str
 ) -> None:
-    """Emit a PytestWarning about the given fixture being incompatible with newer xunit revisions."""
+    """Emits a PytestWarning about the given fixture being incompatible with newer xunit revisions"""
     from _pytest.warning_types import PytestWarning
 
-    xml = request.config.stash.get(xml_key, None)
+    xml = request.config._store.get(xml_key, None)
     if xml is not None and xml.family not in ("xunit1", "legacy"):
         request.node.warn(
             PytestWarning(
-                f"{fixture_name} is incompatible with junit_family '{xml.family}' (use 'legacy' or 'xunit1')"
+                "{fixture_name} is incompatible with junit_family '{family}' (use 'legacy' or 'xunit1')".format(
+                    fixture_name=fixture_name, family=xml.family
+                )
             )
         )
 
@@ -362,9 +345,9 @@ def record_xml_attribute(request: FixtureRequest) -> Callable[[str, object], Non
 
     attr_func = add_attr_noop
 
-    xml = request.config.stash.get(xml_key, None)
+    xml = request.config._store.get(xml_key, None)
     if xml is not None:
-        node_reporter = xml.node_reporter(request.node.id)
+        node_reporter = xml.node_reporter(request.node.nodeid)
         attr_func = node_reporter.add_attribute
 
     return attr_func
@@ -372,19 +355,18 @@ def record_xml_attribute(request: FixtureRequest) -> Callable[[str, object], Non
 
 def _check_record_param_type(param: str, v: str) -> None:
     """Used by record_testsuite_property to check that the given parameter name is of the proper
-    type."""
+    type"""
     __tracebackhide__ = True
     if not isinstance(v, str):
-        msg = "{param} parameter needs to be a string, but {g} given"  # type: ignore[unreachable]
+        msg = "{param} parameter needs to be a string, but {g} given"
         raise TypeError(msg.format(param=param, g=type(v).__name__))
 
 
 @pytest.fixture(scope="session")
 def record_testsuite_property(request: FixtureRequest) -> Callable[[str, object], None]:
-    """Record a new ``<property>`` tag as child of the root ``<testsuite>``.
-
-    This is suitable to writing global information regarding the entire test
-    suite, and is compatible with ``xunit2`` JUnit family.
+    """
+    Records a new ``<property>`` tag as child of the root ``<testsuite>``. This is suitable to
+    writing global information regarding the entire test suite, and is compatible with ``xunit2`` JUnit family.
 
     This is a ``session``-scoped fixture which is called with ``(name, value)``. Example:
 
@@ -394,27 +376,19 @@ def record_testsuite_property(request: FixtureRequest) -> Callable[[str, object]
             record_testsuite_property("ARCH", "PPC")
             record_testsuite_property("STORAGE_TYPE", "CEPH")
 
-    :param name:
-        The property name.
-    :param value:
-        The property value. Will be converted to a string.
-
-    .. warning::
-
-        Currently this fixture **does not work** with the
-        `pytest-xdist <https://github.com/pytest-dev/pytest-xdist>`__ plugin. See
-        :issue:`7767` for details.
+    ``name`` must be a string, ``value`` will be converted to a string and properly xml-escaped.
     """
+
     __tracebackhide__ = True
 
     def record_func(name: str, value: object) -> None:
-        """No-op function in case --junit-xml was not passed in the command-line."""
+        """noop function in case --junitxml was not passed in the command-line"""
         __tracebackhide__ = True
         _check_record_param_type("name", name)
 
-    xml = request.config.stash.get(xml_key, None)
+    xml = request.config._store.get(xml_key, None)
     if xml is not None:
-        record_func = xml.add_global_property
+        record_func = xml.add_global_property  # noqa
     return record_func
 
 
@@ -428,7 +402,7 @@ def pytest_addoption(parser: Parser) -> None:
         metavar="path",
         type=functools.partial(filename_arg, optname="--junitxml"),
         default=None,
-        help="Create junit-xml style report file at given path",
+        help="create junit-xml style report file at given path.",
     )
     group.addoption(
         "--junitprefix",
@@ -436,15 +410,15 @@ def pytest_addoption(parser: Parser) -> None:
         action="store",
         metavar="str",
         default=None,
-        help="Prepend prefix to classnames in junit-xml output",
+        help="prepend prefix to classnames in junit-xml output",
     )
     parser.addini(
         "junit_suite_name", "Test suite name for JUnit report", default="pytest"
     )
     parser.addini(
         "junit_logging",
-        "Write captured log messages to JUnit report",
-        type=_JunitLogging,
+        "Write captured log messages to JUnit report: "
+        "one of no|log|system-out|system-err|out-err|all",
         default="no",
     )
     parser.addini(
@@ -455,51 +429,53 @@ def pytest_addoption(parser: Parser) -> None:
     )
     parser.addini(
         "junit_duration_report",
-        "Duration time to report",
-        type=_JunitDurationReport,
+        "Duration time to report: one of total|call",
         default="total",
-    )
+    )  # choices=['total', 'call'])
     parser.addini(
-        "junit_family",
-        "Emit XML for schema",
-        type=_JunitFamily,
-        default="xunit2",
+        "junit_family", "Emit XML for schema: one of legacy|xunit1|xunit2", default=None
     )
 
 
 def pytest_configure(config: Config) -> None:
     xmlpath = config.option.xmlpath
-    # Prevent opening xmllog on worker nodes (xdist).
+    # prevent opening xmllog on worker nodes (xdist)
     if xmlpath and not hasattr(config, "workerinput"):
-        config.stash[xml_key] = LogXML(
+        junit_family = config.getini("junit_family")
+        if not junit_family:
+            _issue_warning_captured(deprecated.JUNIT_XML_DEFAULT_FAMILY, config.hook, 2)
+            junit_family = "xunit1"
+        config._store[xml_key] = LogXML(
             xmlpath,
             config.option.junitprefix,
             config.getini("junit_suite_name"),
             config.getini("junit_logging"),
             config.getini("junit_duration_report"),
-            config.getini("junit_family"),
+            junit_family,
             config.getini("junit_log_passing_tests"),
         )
-        config.pluginmanager.register(config.stash[xml_key])
+        config.pluginmanager.register(config._store[xml_key])
 
 
 def pytest_unconfigure(config: Config) -> None:
-    xml = config.stash.get(xml_key, None)
+    xml = config._store.get(xml_key, None)
     if xml:
-        del config.stash[xml_key]
+        del config._store[xml_key]
         config.pluginmanager.unregister(xml)
 
 
-def mangle_test_address(address: str) -> list[str]:
-    oid = NodeId.parse(address)
-    names = [oid.path, *oid.names]
-    # Convert file path to dotted path.
+def mangle_test_address(address: str) -> List[str]:
+    path, possible_open_bracket, params = address.partition("[")
+    names = path.split("::")
+    try:
+        names.remove("()")
+    except ValueError:
+        pass
+    # convert file path to dotted path
     names[0] = names[0].replace(nodes.SEP, ".")
-    names[0] = re.sub(r"\.py$", "", names[0])
-    # Put any params back as one opaque bracket (the '-'-separated
-    # param-call-boundary structure inside cannot be reliably recovered).
-    if oid.params is not None:
-        names[-1] += f"[{oid.params}]"
+    names[0] = _py_ext_re.sub("", names[0])
+    # put any params back
+    names[-1] += possible_open_bracket + params
     return names
 
 
@@ -507,11 +483,11 @@ class LogXML:
     def __init__(
         self,
         logfile,
-        prefix: str | None,
+        prefix: Optional[str],
         suite_name: str = "pytest",
-        logging: _JunitLogging = "no",
-        report_duration: _JunitDurationReport = "total",
-        family: _JunitFamily = "xunit1",
+        logging: str = "no",
+        report_duration: str = "total",
+        family="xunit1",
         log_passing_tests: bool = True,
     ) -> None:
         logfile = os.path.expanduser(os.path.expandvars(logfile))
@@ -522,53 +498,43 @@ class LogXML:
         self.log_passing_tests = log_passing_tests
         self.report_duration = report_duration
         self.family = family
-        self.stats: dict[str, int] = dict.fromkeys(
+        self.stats = dict.fromkeys(
             ["error", "passed", "failure", "skipped"], 0
-        )
-        self.node_reporters: dict[tuple[NodeId, object], _NodeReporter] = {}
-        self.node_reporters_ordered: list[_NodeReporter] = []
-        self.global_properties: list[tuple[str, str]] = []
+        )  # type: Dict[str, int]
+        self.node_reporters = (
+            {}
+        )  # type: Dict[Tuple[Union[str, TestReport], object], _NodeReporter]
+        self.node_reporters_ordered = []  # type: List[_NodeReporter]
+        self.global_properties = []  # type: List[Tuple[str, py.xml.raw]]
 
         # List of reports that failed on call but teardown is pending.
-        self.open_reports: list[TestReport] = []
+        self.open_reports = []  # type: List[TestReport]
         self.cnt_double_fail_tests = 0
 
-        # Replaces convenience family with real family.
+        # Replaces convenience family with real family
         if self.family == "legacy":
             self.family = "xunit1"
 
     def finalize(self, report: TestReport) -> None:
-        node_id = report.id
-        # Local hack to handle xdist report order.
+        nodeid = getattr(report, "nodeid", report)
+        # local hack to handle xdist report order
         workernode = getattr(report, "node", None)
-        reporter = self.node_reporters.pop((node_id, workernode))
-
-        for propname, propvalue in report.user_properties:
-            reporter.add_property(propname, str(propvalue))
-
+        reporter = self.node_reporters.pop((nodeid, workernode))
         if reporter is not None:
             reporter.finalize()
 
-    def node_reporter(self, report: BaseReport | NodeId | str) -> _NodeReporter:
-        match report:
-            case NodeId():
-                node_id = coerce_node_id(report)
-            case str():
-                node_id = coerce_node_id(report)
-            case BaseReport():
-                node_id = report.id
-            case _:  # pragma: no cover
-                assert_never(report)
-        # Local hack to handle xdist report order.
+    def node_reporter(self, report: Union[TestReport, str]) -> _NodeReporter:
+        nodeid = getattr(report, "nodeid", report)  # type: Union[str, TestReport]
+        # local hack to handle xdist report order
         workernode = getattr(report, "node", None)
 
-        key = node_id, workernode
+        key = nodeid, workernode
 
         if key in self.node_reporters:
             # TODO: breaks for --dist=each
             return self.node_reporters[key]
 
-        reporter = _NodeReporter(node_id, self)
+        reporter = _NodeReporter(nodeid, self)
 
         self.node_reporters[key] = reporter
         self.node_reporters_ordered.append(reporter)
@@ -579,19 +545,19 @@ class LogXML:
         if key in self.stats:
             self.stats[key] += 1
 
-    def _opentestcase(self, report: TestReport | CollectReport) -> _NodeReporter:
+    def _opentestcase(self, report: TestReport) -> _NodeReporter:
         reporter = self.node_reporter(report)
         reporter.record_testreport(report)
         return reporter
 
     def pytest_runtest_logreport(self, report: TestReport) -> None:
-        """Handle a setup/call/teardown report, generating the appropriate
-        XML tags as necessary.
+        """handle a setup/call/teardown report, generating the appropriate
+        xml tags as necessary.
 
-        Note: due to plugins like xdist, this hook may be called in interlaced
-        order with reports from other nodes. For example:
+        note: due to plugins like xdist, this hook may be called in interlaced
+        order with reports from other nodes. for example:
 
-        Usual call order:
+        usual call order:
             -> setup node1
             -> call node1
             -> teardown node1
@@ -599,7 +565,7 @@ class LogXML:
             -> call node2
             -> teardown node2
 
-        Possible call order in xdist:
+        possible call order in xdist:
             -> setup node1
             -> call node1
             -> setup node2
@@ -614,7 +580,7 @@ class LogXML:
                 reporter.append_pass(report)
         elif report.failed:
             if report.when == "teardown":
-                # The following vars are needed when xdist plugin is used.
+                # The following vars are needed when xdist plugin is used
                 report_wid = getattr(report, "worker_id", None)
                 report_ii = getattr(report, "item_index", None)
                 close_report = next(
@@ -622,7 +588,7 @@ class LogXML:
                         rep
                         for rep in self.open_reports
                         if (
-                            rep.id == report.id
+                            rep.nodeid == report.nodeid
                             and getattr(rep, "item_index", None) == report_ii
                             and getattr(rep, "worker_id", None) == report_wid
                         )
@@ -632,19 +598,9 @@ class LogXML:
                 if close_report:
                     # We need to open new testcase in case we have failure in
                     # call and error in teardown in order to follow junit
-                    # schema.
+                    # schema
                     self.finalize(close_report)
-                else:
-                    # A passing call with a teardown error creates separate
-                    # terminal reports, but JUnit XML keeps one testcase
-                    # element for that item (#3850).
-                    self.cnt_double_fail_tests += int(
-                        (
-                            report.id,
-                            getattr(report, "node", None),
-                        )
-                        in self.node_reporters
-                    )
+                    self.cnt_double_fail_tests += 1
             reporter = self._opentestcase(report)
             if report.when == "call":
                 reporter.append_failure(report)
@@ -661,6 +617,9 @@ class LogXML:
             reporter = self._opentestcase(report)
             reporter.write_captured_output(report)
 
+            for propname, propvalue in report.user_properties:
+                reporter.add_property(propname, str(propvalue))
+
             self.finalize(report)
             report_wid = getattr(report, "worker_id", None)
             report_ii = getattr(report, "item_index", None)
@@ -669,7 +628,7 @@ class LogXML:
                     rep
                     for rep in self.open_reports
                     if (
-                        rep.id == report.id
+                        rep.nodeid == report.nodeid
                         and getattr(rep, "item_index", None) == report_ii
                         and getattr(rep, "worker_id", None) == report_wid
                     )
@@ -680,13 +639,14 @@ class LogXML:
                 self.open_reports.remove(close_report)
 
     def update_testcase_duration(self, report: TestReport) -> None:
-        """Accumulate total duration for nodeid from given report and update
-        the Junit.testcase with the new total if already created."""
-        if self.report_duration in {"total", report.when}:
+        """accumulates total duration for nodeid from given report and updates
+        the Junit.testcase with the new total if already created.
+        """
+        if self.report_duration == "total" or report.when == self.report_duration:
             reporter = self.node_reporter(report)
             reporter.duration += getattr(report, "duration", 0.0)
 
-    def pytest_collectreport(self, report: CollectReport) -> None:
+    def pytest_collectreport(self, report: TestReport) -> None:
         if not report.passed:
             reporter = self._opentestcase(report)
             if report.failed:
@@ -697,65 +657,59 @@ class LogXML:
     def pytest_internalerror(self, excrepr: ExceptionRepr) -> None:
         reporter = self.node_reporter("internal")
         reporter.attrs.update(classname="pytest", name="internal")
-        reporter._add_simple("error", "internal error", str(excrepr))
+        reporter._add_simple(Junit.error, "internal error", excrepr)
 
     def pytest_sessionstart(self) -> None:
-        self.suite_start = timing.Instant()
+        self.suite_start_time = timing.time()
 
     def pytest_sessionfinish(self) -> None:
         dirname = os.path.dirname(os.path.abspath(self.logfile))
-        # exist_ok avoids filesystem race conditions between checking path existence and requesting creation
-        os.makedirs(dirname, exist_ok=True)
+        if not os.path.isdir(dirname):
+            os.makedirs(dirname)
+        logfile = open(self.logfile, "w", encoding="utf-8")
+        suite_stop_time = timing.time()
+        suite_time_delta = suite_stop_time - self.suite_start_time
 
-        with open(self.logfile, "w", encoding="utf-8") as logfile:
-            duration = self.suite_start.elapsed()
+        numtests = (
+            self.stats["passed"]
+            + self.stats["failure"]
+            + self.stats["skipped"]
+            + self.stats["error"]
+            - self.cnt_double_fail_tests
+        )
+        logfile.write('<?xml version="1.0" encoding="utf-8"?>')
 
-            numtests = (
-                self.stats["passed"]
-                + self.stats["failure"]
-                + self.stats["skipped"]
-                + self.stats["error"]
-                - self.cnt_double_fail_tests
-            )
-            logfile.write('<?xml version="1.0" encoding="utf-8"?>')
+        suite_node = Junit.testsuite(
+            self._get_global_properties_node(),
+            [x.to_xml() for x in self.node_reporters_ordered],
+            name=self.suite_name,
+            errors=str(self.stats["error"]),
+            failures=str(self.stats["failure"]),
+            skipped=str(self.stats["skipped"]),
+            tests=str(numtests),
+            time="%.3f" % suite_time_delta,
+            timestamp=datetime.fromtimestamp(self.suite_start_time).isoformat(),
+            hostname=platform.node(),
+        )
+        logfile.write(Junit.testsuites([suite_node]).unicode(indent=0))
+        logfile.close()
 
-            suite_node = ET.Element(
-                "testsuite",
-                name=self.suite_name,
-                errors=str(self.stats["error"]),
-                failures=str(self.stats["failure"]),
-                skipped=str(self.stats["skipped"]),
-                tests=str(numtests),
-                time=f"{duration.seconds:.3f}",
-                timestamp=self.suite_start.as_utc().astimezone().isoformat(),
-                hostname=platform.node(),
-            )
-            global_properties = self._get_global_properties_node()
-            if global_properties is not None:
-                suite_node.append(global_properties)
-            for node_reporter in self.node_reporters_ordered:
-                suite_node.append(node_reporter.to_xml())
-            testsuites = ET.Element("testsuites")
-            testsuites.set("name", "pytest tests")
-            testsuites.append(suite_node)
-            logfile.write(ET.tostring(testsuites, encoding="unicode"))
-
-    def pytest_terminal_summary(
-        self, terminalreporter: TerminalReporter, config: pytest.Config
-    ) -> None:
-        if config.get_verbosity() >= 0:
-            terminalreporter.write_sep("-", f"generated xml file: {self.logfile}")
+    def pytest_terminal_summary(self, terminalreporter: TerminalReporter) -> None:
+        terminalreporter.write_sep("-", "generated xml file: {}".format(self.logfile))
 
     def add_global_property(self, name: str, value: object) -> None:
         __tracebackhide__ = True
         _check_record_param_type("name", name)
         self.global_properties.append((name, bin_xml_escape(value)))
 
-    def _get_global_properties_node(self) -> ET.Element | None:
-        """Return a Junit node containing custom properties, if any."""
+    def _get_global_properties_node(self) -> Union[py.xml.Tag, str]:
+        """Return a Junit node containing custom properties, if any.
+        """
         if self.global_properties:
-            properties = ET.Element("properties")
-            for name, value in self.global_properties:
-                properties.append(ET.Element("property", name=name, value=value))
-            return properties
-        return None
+            return Junit.properties(
+                [
+                    Junit.property(name=name, value=value)
+                    for name, value in self.global_properties
+                ]
+            )
+        return ""

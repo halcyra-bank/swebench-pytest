@@ -1,8 +1,9 @@
-from __future__ import annotations
-
-from itertools import islice
 import pprint
 import reprlib
+from typing import Any
+from typing import Dict
+from typing import IO
+from typing import Optional
 
 
 def _try_repr_or_str(obj: object) -> str:
@@ -11,7 +12,7 @@ def _try_repr_or_str(obj: object) -> str:
     except (KeyboardInterrupt, SystemExit):
         raise
     except BaseException:
-        return f'{type(obj).__name__}("{obj}")'
+        return '{}("{}")'.format(type(obj).__name__, obj)
 
 
 def _format_repr_exception(exc: BaseException, obj: object) -> str:
@@ -19,10 +20,10 @@ def _format_repr_exception(exc: BaseException, obj: object) -> str:
         exc_info = _try_repr_or_str(exc)
     except (KeyboardInterrupt, SystemExit):
         raise
-    except BaseException as inner_exc:
-        exc_info = f"unpresentable exception ({_try_repr_or_str(inner_exc)})"
-    return (
-        f"<[{exc_info} raised in repr()] {type(obj).__name__} object at 0x{id(obj):x}>"
+    except BaseException as exc:
+        exc_info = "unpresentable exception ({})".format(_try_repr_or_str(exc))
+    return "<[{} raised in repr()] {} object at 0x{:x}>".format(
+        exc_info, type(obj).__name__, id(obj)
     )
 
 
@@ -35,39 +36,23 @@ def _ellipsize(s: str, maxsize: int) -> str:
 
 
 class SafeRepr(reprlib.Repr):
-    """
-    repr.Repr that limits the resulting size of repr() and includes
-    information on exceptions raised during the call.
+    """subclass of repr.Repr that limits the resulting size of repr()
+    and includes information on exceptions raised during the call.
     """
 
-    def __init__(self, maxsize: int | None, use_ascii: bool = False) -> None:
-        """
-        :param maxsize:
-            If not None, will truncate the resulting repr to that specific size, using ellipsis
-            somewhere in the middle to hide the extra text.
-            If None, will not impose any size limits on the returning repr.
-        """
+    def __init__(self, maxsize: int) -> None:
         super().__init__()
-        # ``maxstring`` is used by the superclass, and needs to be an int; using a
-        # very large number in case maxsize is None, meaning we want to disable
-        # truncation.
-        self.maxstring = maxsize if maxsize is not None else 1_000_000_000
+        self.maxstring = maxsize
         self.maxsize = maxsize
-        self.use_ascii = use_ascii
 
     def repr(self, x: object) -> str:
         try:
-            if self.use_ascii:
-                s = ascii(x)
-            else:
-                s = super().repr(x)
+            s = super().repr(x)
         except (KeyboardInterrupt, SystemExit):
             raise
         except BaseException as exc:
             s = _format_repr_exception(exc, x)
-        if self.maxsize is not None:
-            s = _ellipsize(s, self.maxsize)
-        return s
+        return _ellipsize(s, self.maxsize)
 
     def repr_instance(self, x: object, level: int) -> str:
         try:
@@ -76,38 +61,11 @@ class SafeRepr(reprlib.Repr):
             raise
         except BaseException as exc:
             s = _format_repr_exception(exc, x)
-        if self.maxsize is not None:
-            s = _ellipsize(s, self.maxsize)
-
-        return s
-
-    def repr_dict(self, x: dict[object, object], level: int) -> str:
-        """Represent a dict while preserving its insertion order.
-
-        Differs from ``reprlib.Repr.repr_dict`` by iterating directly over ``x``
-        rather than using the stdlib's sorting helper.
-        """
-        fillvalue = "..."
-        n = len(x)
-        if n == 0:
-            return "{}"
-        if level <= 0:
-            return "{" + fillvalue + "}"
-        newlevel = level - 1
-        repr1 = self.repr1
-        pieces = []
-        for key in islice(x, self.maxdict):
-            keyrepr = repr1(key, newlevel)
-            valrepr = repr1(x[key], newlevel)
-            pieces.append(f"{keyrepr}: {valrepr}")
-        if n > self.maxdict:
-            pieces.append(fillvalue)
-        return "{" + ", ".join(pieces) + "}"
+        return _ellipsize(s, self.maxsize)
 
 
 def safeformat(obj: object) -> str:
-    """Return a pretty printed string for the given object.
-
+    """return a pretty printed string for the given object.
     Failing __repr__ functions of user instances will be represented
     with a short exception info.
     """
@@ -117,39 +75,52 @@ def safeformat(obj: object) -> str:
         return _format_repr_exception(exc, obj)
 
 
-# Maximum size of overall repr of objects to display during assertion errors.
-DEFAULT_REPR_MAX_SIZE = 240
-
-
-def saferepr(
-    obj: object, maxsize: int | None = DEFAULT_REPR_MAX_SIZE, use_ascii: bool = False
-) -> str:
-    """Return a size-limited safe repr-string for the given object.
-
+def saferepr(obj: object, maxsize: int = 240) -> str:
+    """return a size-limited safe repr-string for the given object.
     Failing __repr__ functions of user instances will be represented
     with a short exception info and 'saferepr' generally takes
-    care to never raise exceptions itself.
-
-    This function is a wrapper around the Repr/reprlib functionality of the
-    stdlib.
+    care to never raise exceptions itself.  This function is a wrapper
+    around the Repr/reprlib functionality of the standard 2.6 lib.
     """
-    return SafeRepr(maxsize, use_ascii).repr(obj)
+    return SafeRepr(maxsize).repr(obj)
 
 
-def saferepr_unlimited(obj: object, use_ascii: bool = True) -> str:
-    """Return an unlimited-size safe repr-string for the given object.
+class AlwaysDispatchingPrettyPrinter(pprint.PrettyPrinter):
+    """PrettyPrinter that always dispatches (regardless of width)."""
 
-    As with saferepr, failing __repr__ functions of user instances
-    will be represented with a short exception info.
+    def _format(
+        self,
+        object: object,
+        stream: IO[str],
+        indent: int,
+        allowance: int,
+        context: Dict[int, Any],
+        level: int,
+    ) -> None:
+        # Type ignored because _dispatch is private.
+        p = self._dispatch.get(type(object).__repr__, None)  # type: ignore[attr-defined]
 
-    This function is a wrapper around simple repr.
+        objid = id(object)
+        if objid in context or p is None:
+            # Type ignored because _format is private.
+            super()._format(  # type: ignore[misc]
+                object, stream, indent, allowance, context, level,
+            )
+            return
 
-    Note: a cleaner solution would be to alter ``saferepr``this way
-    when maxsize=None, but that might affect some other code.
-    """
-    try:
-        if use_ascii:
-            return ascii(obj)
-        return repr(obj)
-    except Exception as exc:
-        return _format_repr_exception(exc, obj)
+        context[objid] = 1
+        p(self, object, stream, indent, allowance, context, level + 1)
+        del context[objid]
+
+
+def _pformat_dispatch(
+    object: object,
+    indent: int = 1,
+    width: int = 80,
+    depth: Optional[int] = None,
+    *,
+    compact: bool = False
+) -> str:
+    return AlwaysDispatchingPrettyPrinter(
+        indent=indent, width=width, depth=depth, compact=compact
+    ).pformat(object)

@@ -1,11 +1,8 @@
-from __future__ import annotations
-
-import os.path
+import py
 
 import pytest
 
-
-mydir = os.path.dirname(__file__)
+mydir = py.path.local(__file__).dirpath()
 
 
 def pytest_runtest_setup(item):
@@ -14,4 +11,4 @@ def pytest_runtest_setup(item):
             return
         mod = item.getparent(pytest.Module).obj
         if hasattr(mod, "hello"):
-            print(f"mod.hello {mod.hello!r}")
+            print("mod.hello {!r}".format(mod.hello))
