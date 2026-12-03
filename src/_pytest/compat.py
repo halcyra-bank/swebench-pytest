@@ -67,9 +67,15 @@ def num_mock_patch_args(function):
     mock_modules = [sys.modules.get("mock"), sys.modules.get("unittest.mock")]
     if any(mock_modules):
         sentinels = [m.DEFAULT for m in mock_modules if m is not None]
-        return len(
-            [p for p in patchings if not p.attribute_name and p.new in sentinels]
-        )
+        return len([
+            p for p in patchings 
+            if not p.attribute_name and (
+                # Skip numpy arrays since they can't be in sentinels
+                (not hasattr(p.new, '__array__') and p.new in sentinels) or
+                # Handle case where p.new is DEFAULT
+                any(p.new is m.DEFAULT for m in mock_modules if m is not None)
+            )
+        ])
     return len(patchings)
 
 
