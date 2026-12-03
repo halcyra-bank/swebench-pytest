@@ -1,31 +1,26 @@
-# mypy: allow-untyped-defs
-from __future__ import annotations
+import sys
 
-from collections.abc import Sequence
-
+import pytest
 from _pytest._code.code import ExceptionChainRepr
-from _pytest._code.code import ExceptionRepr
-from _pytest.approx import approx
-from _pytest.config import Config
-from _pytest.pytester import Pytester
+from _pytest.pathlib import Path
 from _pytest.reports import CollectReport
 from _pytest.reports import TestReport
-import pytest
 
 
 class TestReportSerialization:
-    def test_xdist_longrepr_to_str_issue_241(self, pytester: Pytester) -> None:
-        """Regarding issue pytest-xdist#241.
+    def test_xdist_longrepr_to_str_issue_241(self, testdir):
+        """
+        Regarding issue pytest-xdist#241
 
         This test came originally from test_remote.py in xdist (ca03269).
         """
-        pytester.makepyfile(
+        testdir.makepyfile(
             """
             def test_a(): assert False
             def test_b(): pass
         """
         )
-        reprec = pytester.inline_run()
+        reprec = testdir.inline_run()
         reports = reprec.getreports("pytest_runtest_logreport")
         assert len(reports) == 6
         test_a_call = reports[1]
@@ -37,12 +32,12 @@ class TestReportSerialization:
         assert test_b_call.outcome == "passed"
         assert test_b_call._to_json()["longrepr"] is None
 
-    def test_xdist_report_longrepr_reprcrash_130(self, pytester: Pytester) -> None:
+    def test_xdist_report_longrepr_reprcrash_130(self, testdir) -> None:
         """Regarding issue pytest-xdist#130
 
         This test came originally from test_remote.py in xdist (ca03269).
         """
-        reprec = pytester.inline_runsource(
+        reprec = testdir.inline_runsource(
             """
                     def test_fail():
                         assert False, 'Expected Message'
@@ -52,25 +47,15 @@ class TestReportSerialization:
         assert len(reports) == 3
         rep = reports[1]
         added_section = ("Failure Metadata", "metadata metadata", "*")
-        assert isinstance(rep.longrepr, ExceptionRepr)
         rep.longrepr.sections.append(added_section)
         d = rep._to_json()
         a = TestReport._from_json(d)
-        assert isinstance(a.longrepr, ExceptionRepr)
+        assert a.longrepr is not None
         # Check assembled == rep
         assert a.__dict__.keys() == rep.__dict__.keys()
-        for key in rep.__dict__:
-            if key == "longrepr":
-                continue
-            if key == "_id":
-                # _from_json() reconstructs a NodeId via NodeId.parse() from
-                # the plain nodeid string on the wire; compare by string form
-                # to be independent of any cached state on the instance.
-                assert str(a._id) == str(rep._id)
-                continue
-            assert getattr(a, key) == getattr(rep, key)
-        assert rep.longrepr.reprcrash is not None
-        assert a.longrepr.reprcrash is not None
+        for key in rep.__dict__.keys():
+            if key != "longrepr":
+                assert getattr(a, key) == getattr(rep, key)
         assert rep.longrepr.reprcrash.lineno == a.longrepr.reprcrash.lineno
         assert rep.longrepr.reprcrash.message == a.longrepr.reprcrash.message
         assert rep.longrepr.reprcrash.path == a.longrepr.reprcrash.path
@@ -83,28 +68,14 @@ class TestReportSerialization:
         # Missing section attribute PR171
         assert added_section in a.longrepr.sections
 
-    def test_to_json_nodeid_wire_shape(self, pytester: Pytester) -> None:
-        """The JSON wire payload must keep a plain top-level string "nodeid"
-        key (never an internal NodeId object / "_id" key) -- pytest-xdist
-        depends on this exact shape to serialize reports across processes.
-        """
-        reprec = pytester.inline_runsource("def test_a(): pass")
-        reports = reprec.getreports("pytest_runtest_logreport")
-        rep = reports[1]
-        assert rep.when == "call"
-        d = rep._to_json()
-        assert d["nodeid"] == "test_to_json_nodeid_wire_shape.py::test_a"
-        assert d["nodeid"] == rep.nodeid
-        assert "_id" not in d
-
-    def test_reprentries_serialization_170(self, pytester: Pytester) -> None:
+    def test_reprentries_serialization_170(self, testdir) -> None:
         """Regarding issue pytest-xdist#170
 
         This test came originally from test_remote.py in xdist (ca03269).
         """
         from _pytest._code.code import ReprEntry
 
-        reprec = pytester.inline_runsource(
+        reprec = testdir.inline_runsource(
             """
                             def test_repr_entry():
                                 x = 0
@@ -115,40 +86,32 @@ class TestReportSerialization:
         reports = reprec.getreports("pytest_runtest_logreport")
         assert len(reports) == 3
         rep = reports[1]
-        assert isinstance(rep.longrepr, ExceptionRepr)
         d = rep._to_json()
         a = TestReport._from_json(d)
-        assert isinstance(a.longrepr, ExceptionRepr)
+        assert a.longrepr is not None
 
         rep_entries = rep.longrepr.reprtraceback.reprentries
         a_entries = a.longrepr.reprtraceback.reprentries
-        for a_entry, rep_entry in zip(a_entries, rep_entries, strict=True):
-            assert isinstance(rep_entry, ReprEntry)
-            assert rep_entry.reprfileloc is not None
-            assert rep_entry.reprfuncargs is not None
-            assert rep_entry.reprlocals is not None
+        for i in range(len(a_entries)):
+            assert isinstance(rep_entries[i], ReprEntry)
+            assert rep_entries[i].lines == a_entries[i].lines
+            assert rep_entries[i].reprfileloc.lineno == a_entries[i].reprfileloc.lineno
+            assert (
+                rep_entries[i].reprfileloc.message == a_entries[i].reprfileloc.message
+            )
+            assert rep_entries[i].reprfileloc.path == a_entries[i].reprfileloc.path
+            assert rep_entries[i].reprfuncargs.args == a_entries[i].reprfuncargs.args
+            assert rep_entries[i].reprlocals.lines == a_entries[i].reprlocals.lines
+            assert rep_entries[i].style == a_entries[i].style
 
-            assert isinstance(a_entry, ReprEntry)
-            assert a_entry.reprfileloc is not None
-            assert a_entry.reprfuncargs is not None
-            assert a_entry.reprlocals is not None
-
-            assert rep_entry.lines == a_entry.lines
-            assert rep_entry.reprfileloc.lineno == a_entry.reprfileloc.lineno
-            assert rep_entry.reprfileloc.message == a_entry.reprfileloc.message
-            assert rep_entry.reprfileloc.path == a_entry.reprfileloc.path
-            assert rep_entry.reprfuncargs.args == a_entry.reprfuncargs.args
-            assert rep_entry.reprlocals.lines == a_entry.reprlocals.lines
-            assert rep_entry.style == a_entry.style
-
-    def test_reprentries_serialization_196(self, pytester: Pytester) -> None:
+    def test_reprentries_serialization_196(self, testdir) -> None:
         """Regarding issue pytest-xdist#196
 
         This test came originally from test_remote.py in xdist (ca03269).
         """
         from _pytest._code.code import ReprEntryNative
 
-        reprec = pytester.inline_runsource(
+        reprec = testdir.inline_runsource(
             """
                             def test_repr_entry_native():
                                 x = 0
@@ -159,20 +122,21 @@ class TestReportSerialization:
         reports = reprec.getreports("pytest_runtest_logreport")
         assert len(reports) == 3
         rep = reports[1]
-        assert isinstance(rep.longrepr, ExceptionRepr)
         d = rep._to_json()
         a = TestReport._from_json(d)
-        assert isinstance(a.longrepr, ExceptionRepr)
+        assert a.longrepr is not None
 
         rep_entries = rep.longrepr.reprtraceback.reprentries
         a_entries = a.longrepr.reprtraceback.reprentries
-        for rep_entry, a_entry in zip(rep_entries, a_entries, strict=True):
-            assert isinstance(rep_entry, ReprEntryNative)
-            assert rep_entry.lines == a_entry.lines
+        for i in range(len(a_entries)):
+            assert isinstance(rep_entries[i], ReprEntryNative)
+            assert rep_entries[i].lines == a_entries[i].lines
 
-    def test_itemreport_outcomes(self, pytester: Pytester) -> None:
-        # This test came originally from test_remote.py in xdist (ca03269).
-        reprec = pytester.inline_runsource(
+    def test_itemreport_outcomes(self, testdir):
+        """
+        This test came originally from test_remote.py in xdist (ca03269).
+        """
+        reprec = testdir.inline_runsource(
             """
             import pytest
             def test_pass(): pass
@@ -196,7 +160,7 @@ class TestReportSerialization:
             assert newrep.failed == rep.failed
             assert newrep.skipped == rep.skipped
             if newrep.skipped and not hasattr(newrep, "wasxfail"):
-                assert isinstance(newrep.longrepr, tuple)
+                assert newrep.longrepr is not None
                 assert len(newrep.longrepr) == 3
             assert newrep.outcome == rep.outcome
             assert newrep.when == rep.when
@@ -204,9 +168,9 @@ class TestReportSerialization:
             if rep.failed:
                 assert newrep.longreprtext == rep.longreprtext
 
-    def test_collectreport_passed(self, pytester: Pytester) -> None:
+    def test_collectreport_passed(self, testdir):
         """This test came originally from test_remote.py in xdist (ca03269)."""
-        reprec = pytester.inline_runsource("def test_func(): pass")
+        reprec = testdir.inline_runsource("def test_func(): pass")
         reports = reprec.getreports("pytest_collectreport")
         for rep in reports:
             d = rep._to_json()
@@ -215,9 +179,9 @@ class TestReportSerialization:
             assert newrep.failed == rep.failed
             assert newrep.skipped == rep.skipped
 
-    def test_collectreport_fail(self, pytester: Pytester) -> None:
+    def test_collectreport_fail(self, testdir):
         """This test came originally from test_remote.py in xdist (ca03269)."""
-        reprec = pytester.inline_runsource("qwe abc")
+        reprec = testdir.inline_runsource("qwe abc")
         reports = reprec.getreports("pytest_collectreport")
         assert reports
         for rep in reports:
@@ -229,13 +193,13 @@ class TestReportSerialization:
             if rep.failed:
                 assert newrep.longrepr == str(rep.longrepr)
 
-    def test_extended_report_deserialization(self, pytester: Pytester) -> None:
+    def test_extended_report_deserialization(self, testdir):
         """This test came originally from test_remote.py in xdist (ca03269)."""
-        reprec = pytester.inline_runsource("qwe abc")
+        reprec = testdir.inline_runsource("qwe abc")
         reports = reprec.getreports("pytest_collectreport")
         assert reports
         for rep in reports:
-            rep.extra = True  # type: ignore[attr-defined]
+            rep.extra = True
             d = rep._to_json()
             newrep = CollectReport._from_json(d)
             assert newrep.extra
@@ -245,41 +209,33 @@ class TestReportSerialization:
             if rep.failed:
                 assert newrep.longrepr == str(rep.longrepr)
 
-    def test_paths_support(self, pytester: Pytester) -> None:
-        """Report attributes which are path-like should become strings."""
-        pytester.makepyfile(
+    def test_paths_support(self, testdir):
+        """Report attributes which are py.path or pathlib objects should become strings."""
+        testdir.makepyfile(
             """
             def test_a():
                 assert False
         """
         )
-
-        class MyPathLike:
-            def __init__(self, path: str) -> None:
-                self.path = path
-
-            def __fspath__(self) -> str:
-                return self.path
-
-        reprec = pytester.inline_run()
+        reprec = testdir.inline_run()
         reports = reprec.getreports("pytest_runtest_logreport")
         assert len(reports) == 3
         test_a_call = reports[1]
-        test_a_call.path1 = MyPathLike(str(pytester.path))  # type: ignore[attr-defined]
-        test_a_call.path2 = pytester.path  # type: ignore[attr-defined]
+        test_a_call.path1 = testdir.tmpdir
+        test_a_call.path2 = Path(testdir.tmpdir)
         data = test_a_call._to_json()
-        assert data["path1"] == str(pytester.path)
-        assert data["path2"] == str(pytester.path)
+        assert data["path1"] == str(testdir.tmpdir)
+        assert data["path2"] == str(testdir.tmpdir)
 
-    def test_deserialization_failure(self, pytester: Pytester) -> None:
+    def test_deserialization_failure(self, testdir):
         """Check handling of failure during deserialization of report types."""
-        pytester.makepyfile(
+        testdir.makepyfile(
             """
             def test_a():
                 assert False
         """
         )
-        reprec = pytester.inline_run()
+        reprec = testdir.inline_run()
         reports = reprec.getreports("pytest_runtest_logreport")
         assert len(reports) == 3
         test_a_call = reports[1]
@@ -294,12 +250,10 @@ class TestReportSerialization:
             TestReport._from_json(data)
 
     @pytest.mark.parametrize("report_class", [TestReport, CollectReport])
-    def test_chained_exceptions(
-        self, pytester: Pytester, tw_mock, report_class
-    ) -> None:
+    def test_chained_exceptions(self, testdir, tw_mock, report_class):
         """Check serialization/deserialization of report objects containing chained exceptions (#5786)"""
-        pytester.makepyfile(
-            f"""
+        testdir.makepyfile(
+            """
             def foo():
                 raise ValueError('value error')
             def test_a():
@@ -307,28 +261,28 @@ class TestReportSerialization:
                     foo()
                 except ValueError as e:
                     raise RuntimeError('runtime error') from e
-            if {report_class is CollectReport}:
+            if {error_during_import}:
                 test_a()
-        """
+        """.format(
+                error_during_import=report_class is CollectReport
+            )
         )
 
-        reprec = pytester.inline_run()
+        reprec = testdir.inline_run()
         if report_class is TestReport:
-            reports: Sequence[TestReport] | Sequence[CollectReport] = reprec.getreports(
-                "pytest_runtest_logreport"
-            )
+            reports = reprec.getreports("pytest_runtest_logreport")
             # we have 3 reports: setup/call/teardown
             assert len(reports) == 3
             # get the call report
             report = reports[1]
         else:
             assert report_class is CollectReport
-            # three collection reports: session, test file, directory
+            # two collection reports: session and test file
             reports = reprec.getreports("pytest_collectreport")
-            assert len(reports) == 3
+            assert len(reports) == 2
             report = reports[1]
 
-        def check_longrepr(longrepr: ExceptionChainRepr) -> None:
+        def check_longrepr(longrepr):
             """Check the attributes of the given longrepr object according to the test file.
 
             We can get away with testing both CollectReport and TestReport with this function because
@@ -338,8 +292,8 @@ class TestReportSerialization:
             assert longrepr.sections == [("title", "contents", "=")]
             assert len(longrepr.chain) == 2
             entry1, entry2 = longrepr.chain
-            tb1, _fileloc1, desc1 = entry1
-            tb2, _fileloc2, desc2 = entry2
+            tb1, fileloc1, desc1 = entry1
+            tb2, fileloc2, desc2 = entry2
 
             assert "ValueError('value error')" in str(tb1)
             assert "RuntimeError('runtime error')" in str(tb2)
@@ -352,7 +306,6 @@ class TestReportSerialization:
 
         assert report.failed
         assert len(report.sections) == 0
-        assert isinstance(report.longrepr, ExceptionChainRepr)
         report.longrepr.addsection("title", "contents", "=")
         check_longrepr(report.longrepr)
 
@@ -367,37 +320,63 @@ class TestReportSerialization:
         # elsewhere and we do check the contents of the longrepr object after loading it.
         loaded_report.longrepr.toterminal(tw_mock)
 
-    def test_chained_exceptions_no_reprcrash(self, pytester: Pytester, tw_mock) -> None:
+    def test_chained_exceptions_no_reprcrash(self, testdir, tw_mock) -> None:
         """Regression test for tracebacks without a reprcrash (#5971)
 
         This happens notably on exceptions raised by multiprocess.pool: the exception transfer
         from subprocess to main process creates an artificial exception, which ExceptionInfo
         can't obtain the ReprFileLocation from.
         """
-        pytester.makepyfile(
+        # somehow in Python 3.5 on Windows this test fails with:
+        #   File "c:\...\3.5.4\x64\Lib\multiprocessing\connection.py", line 302, in _recv_bytes
+        #     overlapped=True)
+        # OSError: [WinError 6] The handle is invalid
+        #
+        # so in this platform we opted to use a mock traceback which is identical to the
+        # one produced by the multiprocessing module
+        if sys.version_info[:2] <= (3, 5) and sys.platform.startswith("win"):
+            testdir.makepyfile(
+                """
+                # equivalent of multiprocessing.pool.RemoteTraceback
+                class RemoteTraceback(Exception):
+                    def __init__(self, tb):
+                        self.tb = tb
+                    def __str__(self):
+                        return self.tb
+                def test_a():
+                    try:
+                        raise ValueError('value error')
+                    except ValueError as e:
+                        # equivalent to how multiprocessing.pool.rebuild_exc does it
+                        e.__cause__ = RemoteTraceback('runtime error')
+                        raise e
             """
-            from concurrent.futures import ProcessPoolExecutor
+            )
+        else:
+            testdir.makepyfile(
+                """
+                from concurrent.futures import ProcessPoolExecutor
 
-            def func():
-                raise ValueError('value error')
+                def func():
+                    raise ValueError('value error')
 
-            def test_a():
-                with ProcessPoolExecutor() as p:
-                    p.submit(func).result()
-        """
-        )
+                def test_a():
+                    with ProcessPoolExecutor() as p:
+                        p.submit(func).result()
+            """
+            )
 
-        pytester.syspathinsert()
-        reprec = pytester.inline_run()
+        testdir.syspathinsert()
+        reprec = testdir.inline_run()
 
         reports = reprec.getreports("pytest_runtest_logreport")
 
-        def check_longrepr(longrepr: object) -> None:
+        def check_longrepr(longrepr) -> None:
             assert isinstance(longrepr, ExceptionChainRepr)
             assert len(longrepr.chain) == 2
             entry1, entry2 = longrepr.chain
-            tb1, fileloc1, _desc1 = entry1
-            tb2, fileloc2, _desc2 = entry2
+            tb1, fileloc1, desc1 = entry1
+            tb2, fileloc2, desc2 = entry2
 
             assert "RemoteTraceback" in str(tb1)
             assert "ValueError: value error" in str(tb2)
@@ -421,129 +400,28 @@ class TestReportSerialization:
 
         # for same reasons as previous test, ensure we don't blow up here
         assert loaded_report.longrepr is not None
-        assert isinstance(loaded_report.longrepr, ExceptionChainRepr)
         loaded_report.longrepr.toterminal(tw_mock)
 
-    def test_report_prevent_ConftestImportFailure_hiding_exception(
-        self, pytester: Pytester
-    ) -> None:
-        sub_dir = pytester.path.joinpath("ns")
-        sub_dir.mkdir()
-        sub_dir.joinpath("conftest.py").write_text("import unknown", encoding="utf-8")
+    def test_report_prevent_ConftestImportFailure_hiding_exception(self, testdir):
+        sub_dir = testdir.tmpdir.join("ns").ensure_dir()
+        sub_dir.join("conftest").new(ext=".py").write("import unknown")
 
-        result = pytester.runpytest_subprocess(".")
+        result = testdir.runpytest_subprocess(".")
         result.stdout.fnmatch_lines(["E   *Error: No module named 'unknown'"])
         result.stdout.no_fnmatch_line("ERROR  - *ConftestImportFailure*")
-
-    def test_report_timestamps_match_duration(self, pytester: Pytester, mock_timing):
-        reprec = pytester.inline_runsource(
-            """
-            import pytest
-            from _pytest import timing
-            @pytest.fixture
-            def fixture_():
-                timing.sleep(5)
-                yield
-                timing.sleep(5)
-            def test_1(fixture_): timing.sleep(10)
-        """
-        )
-        reports = reprec.getreports("pytest_runtest_logreport")
-        assert len(reports) == 3
-        for report in reports:
-            data = report._to_json()
-            loaded_report = TestReport._from_json(data)
-            assert loaded_report.stop - loaded_report.start == approx(report.duration)
-
-    @pytest.mark.parametrize(
-        "first_skip_reason, second_skip_reason, skip_reason_output",
-        [("A", "B", "(A; B)"), ("A", "A", "(A)")],
-    )
-    def test_exception_group_with_only_skips(
-        self,
-        pytester: Pytester,
-        first_skip_reason: str,
-        second_skip_reason: str,
-        skip_reason_output: str,
-    ):
-        """
-        Test that when an ExceptionGroup with only Skipped exceptions is raised in teardown,
-        it is reported as a single skipped test, not as an error.
-        This is a regression test for issue #13537.
-        """
-        pytester.makepyfile(
-            test_it=f"""
-            import pytest
-            @pytest.fixture
-            def fixA():
-                yield
-                pytest.skip(reason="{first_skip_reason}")
-            @pytest.fixture
-            def fixB():
-                yield
-                pytest.skip(reason="{second_skip_reason}")
-            def test_skip(fixA, fixB):
-                assert True
-            """
-        )
-        result = pytester.runpytest("-v")
-        result.assert_outcomes(passed=1, skipped=1)
-        out = result.stdout.str()
-        assert skip_reason_output in out
-        assert "ERROR at teardown" not in out
-
-    @pytest.mark.parametrize(
-        "use_item_location, skip_file_location",
-        [(True, "test_it.py"), (False, "runner.py")],
-    )
-    def test_exception_group_skips_use_item_location(
-        self, pytester: Pytester, use_item_location: bool, skip_file_location: str
-    ):
-        """
-        Regression for #13537:
-        If any skip inside an ExceptionGroup has _use_item_location=True,
-        the report location should point to the test item, not the fixture teardown.
-        """
-        pytester.makepyfile(
-            test_it=f"""
-            import pytest
-            @pytest.fixture
-            def fix_item1():
-                yield
-                exc = pytest.skip.Exception("A")
-                exc._use_item_location = True
-                raise exc
-            @pytest.fixture
-            def fix_item2():
-                yield
-                exc = pytest.skip.Exception("B")
-                exc._use_item_location = {use_item_location}
-                raise exc
-            def test_both(fix_item1, fix_item2):
-                assert True
-            """
-        )
-        result = pytester.runpytest("-rs")
-        result.assert_outcomes(passed=1, skipped=1)
-
-        out = result.stdout.str()
-        # Both reasons should appear
-        assert "A" and "B" in out
-        # Crucially, the skip should be attributed to the test item, not teardown
-        assert skip_file_location in out
 
 
 class TestHooks:
     """Test that the hooks are working correctly for plugins"""
 
-    def test_test_report(self, pytester: Pytester, pytestconfig: Config) -> None:
-        pytester.makepyfile(
+    def test_test_report(self, testdir, pytestconfig):
+        testdir.makepyfile(
             """
             def test_a(): assert False
             def test_b(): pass
         """
         )
-        reprec = pytester.inline_run()
+        reprec = testdir.inline_run()
         reports = reprec.getreports("pytest_runtest_logreport")
         assert len(reports) == 6
         for rep in reports:
@@ -558,16 +436,16 @@ class TestHooks:
             assert new_rep.when == rep.when
             assert new_rep.outcome == rep.outcome
 
-    def test_collect_report(self, pytester: Pytester, pytestconfig: Config) -> None:
-        pytester.makepyfile(
+    def test_collect_report(self, testdir, pytestconfig):
+        testdir.makepyfile(
             """
             def test_a(): assert False
             def test_b(): pass
         """
         )
-        reprec = pytester.inline_run()
+        reprec = testdir.inline_run()
         reports = reprec.getreports("pytest_collectreport")
-        assert len(reports) == 3
+        assert len(reports) == 2
         for rep in reports:
             data = pytestconfig.hook.pytest_report_to_serializable(
                 config=pytestconfig, report=rep
@@ -583,15 +461,13 @@ class TestHooks:
     @pytest.mark.parametrize(
         "hook_name", ["pytest_runtest_logreport", "pytest_collectreport"]
     )
-    def test_invalid_report_types(
-        self, pytester: Pytester, pytestconfig: Config, hook_name: str
-    ) -> None:
-        pytester.makepyfile(
+    def test_invalid_report_types(self, testdir, pytestconfig, hook_name):
+        testdir.makepyfile(
             """
             def test_a(): pass
             """
         )
-        reprec = pytester.inline_run()
+        reprec = testdir.inline_run()
         reports = reprec.getreports(hook_name)
         assert reports
         rep = reports[0]

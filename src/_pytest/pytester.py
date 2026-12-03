@@ -1,79 +1,54 @@
-# mypy: allow-untyped-defs
-"""(Disabled by default) support for testing pytest and pytest plugins.
-
-PYTEST_DONT_REWRITE
-"""
-
-from __future__ import annotations
-
+"""(disabled by default) support for testing pytest and pytest plugins."""
 import collections.abc
-from collections.abc import Callable
-from collections.abc import Generator
-from collections.abc import Iterable
-from collections.abc import Mapping
-from collections.abc import Sequence
-import contextlib
-from fnmatch import fnmatch
 import gc
 import importlib
-from io import StringIO
-import locale
 import os
-from pathlib import Path
 import platform
 import re
-import shutil
 import subprocess
 import sys
 import traceback
-from typing import Any
-from typing import Final
-from typing import final
-from typing import IO
-from typing import Literal
-from typing import overload
-from typing import TextIO
-from typing import TYPE_CHECKING
+from fnmatch import fnmatch
+from io import StringIO
+from typing import Callable
+from typing import Dict
+from typing import Generator
+from typing import Iterable
+from typing import List
+from typing import Optional
+from typing import Sequence
+from typing import Tuple
+from typing import Union
 from weakref import WeakKeyDictionary
 
+import py
 from iniconfig import IniConfig
-from iniconfig import SectionWrapper
 
+import pytest
 from _pytest import timing
 from _pytest._code import Source
 from _pytest.capture import _get_multicapture
-from _pytest.compat import NOTSET
-from _pytest.compat import NotSetType
+from _pytest.compat import TYPE_CHECKING
 from _pytest.config import _PluggyPlugin
 from _pytest.config import Config
 from _pytest.config import ExitCode
-from _pytest.config import hookimpl
-from _pytest.config import main
 from _pytest.config import PytestPluginManager
 from _pytest.config.argparsing import Parser
-from _pytest.deprecated import check_ispytest
-from _pytest.fixtures import fixture
 from _pytest.fixtures import FixtureRequest
 from _pytest.main import Session
 from _pytest.monkeypatch import MonkeyPatch
 from _pytest.nodes import Collector
 from _pytest.nodes import Item
-from _pytest.outcomes import fail
-from _pytest.outcomes import importorskip
-from _pytest.outcomes import skip
-from _pytest.pathlib import bestrelpath
 from _pytest.pathlib import make_numbered_dir
-from _pytest.reports import CollectReport
+from _pytest.pathlib import Path
+from _pytest.python import Module
 from _pytest.reports import TestReport
-from _pytest.tmpdir import TempPathFactory
-from _pytest.warning_types import PytestFDWarning
-
+from _pytest.tmpdir import TempdirFactory
 
 if TYPE_CHECKING:
+    from typing import Type
+
     import pexpect
-
-
-pytest_plugins = ["pytester_assertions"]
 
 
 IGNORE_PAM = [  # filenames added when obtaining details about the current user
@@ -87,7 +62,7 @@ def pytest_addoption(parser: Parser) -> None:
         action="store_true",
         dest="lsof",
         default=False,
-        help="Run FD checks if lsof is available",
+        help="run FD checks if lsof is available",
     )
 
     parser.addoption(
@@ -96,13 +71,13 @@ def pytest_addoption(parser: Parser) -> None:
         dest="runpytest",
         choices=("inprocess", "subprocess"),
         help=(
-            "Run pytest sub runs in tests using an 'inprocess' "
+            "run pytest sub runs in tests using an 'inprocess' "
             "or 'subprocess' (python -m main) method"
         ),
     )
 
     parser.addini(
-        "pytester_example_dir", help="Directory to take the pytester example files from"
+        "pytester_example_dir", help="directory to take the pytester example files from"
     )
 
 
@@ -120,19 +95,13 @@ def pytest_configure(config: Config) -> None:
 
 
 class LsofFdLeakChecker:
-    def get_open_files(self) -> list[tuple[str, str]]:
-        if sys.version_info >= (3, 11):
-            # New in Python 3.11, ignores utf-8 mode
-            encoding = locale.getencoding()
-        else:
-            encoding = locale.getpreferredencoding(False)
+    def get_open_files(self) -> List[Tuple[str, str]]:
         out = subprocess.run(
             ("lsof", "-Ffn0", "-p", str(os.getpid())),
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             check=True,
-            text=True,
-            encoding=encoding,
+            universal_newlines=True,
         ).stdout
 
         def isopen(line: str) -> bool:
@@ -165,108 +134,89 @@ class LsofFdLeakChecker:
         else:
             return True
 
-    @hookimpl(wrapper=True, tryfirst=True)
-    def pytest_runtest_protocol(self, item: Item) -> Generator[None, object, object]:
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+    def pytest_runtest_protocol(self, item: Item) -> Generator[None, None, None]:
         lines1 = self.get_open_files()
-        try:
-            return (yield)
-        finally:
-            if hasattr(sys, "pypy_version_info"):
-                gc.collect()
-            lines2 = self.get_open_files()
+        yield
+        if hasattr(sys, "pypy_version_info"):
+            gc.collect()
+        lines2 = self.get_open_files()
 
-            new_fds = {t[0] for t in lines2} - {t[0] for t in lines1}
-            leaked_files = [t for t in lines2 if t[0] in new_fds]
-            if leaked_files:
-                error = [
-                    f"***** {len(leaked_files)} FD leakage detected",
-                    *(str(f) for f in leaked_files),
-                    "*** Before:",
-                    *(str(f) for f in lines1),
-                    "*** After:",
-                    *(str(f) for f in lines2),
-                    f"***** {len(leaked_files)} FD leakage detected",
-                    "*** function {}:{}: {} ".format(*item.location),
-                    "See issue #2366",
-                ]
-                item.warn(PytestFDWarning("\n".join(error)))
+        new_fds = {t[0] for t in lines2} - {t[0] for t in lines1}
+        leaked_files = [t for t in lines2 if t[0] in new_fds]
+        if leaked_files:
+            error = [
+                "***** %s FD leakage detected" % len(leaked_files),
+                *(str(f) for f in leaked_files),
+                "*** Before:",
+                *(str(f) for f in lines1),
+                "*** After:",
+                *(str(f) for f in lines2),
+                "***** %s FD leakage detected" % len(leaked_files),
+                "*** function %s:%s: %s " % item.location,
+                "See issue #2366",
+            ]
+            item.warn(pytest.PytestWarning("\n".join(error)))
 
 
 # used at least by pytest-xdist plugin
 
 
-@fixture
-def _pytest(request: FixtureRequest) -> PytestArg:
+@pytest.fixture
+def _pytest(request: FixtureRequest) -> "PytestArg":
     """Return a helper which offers a gethookrecorder(hook) method which
     returns a HookRecorder instance which helps to make assertions about called
-    hooks."""
+    hooks.
+
+    """
     return PytestArg(request)
 
 
 class PytestArg:
     def __init__(self, request: FixtureRequest) -> None:
-        self._request = request
+        self.request = request
 
-    def gethookrecorder(self, hook) -> HookRecorder:
+    def gethookrecorder(self, hook) -> "HookRecorder":
         hookrecorder = HookRecorder(hook._pm)
-        self._request.addfinalizer(hookrecorder.finish_recording)
+        self.request.addfinalizer(hookrecorder.finish_recording)
         return hookrecorder
 
 
-def get_public_names(values: Iterable[str]) -> list[str]:
+def get_public_names(values):
     """Only return names from iterator values without a leading underscore."""
     return [x for x in values if x[0] != "_"]
 
 
-@final
-class RecordedHookCall:
-    """A recorded call to a hook.
-
-    The arguments to the hook call are set as attributes.
-    For example:
-
-    .. code-block:: python
-
-        calls = hook_recorder.getcalls("pytest_runtest_setup")
-        # Suppose pytest_runtest_setup was called once with `item=an_item`.
-        assert calls[0].item is an_item
-    """
-
-    def __init__(self, name: str, kwargs) -> None:
+class ParsedCall:
+    def __init__(self, name, kwargs):
         self.__dict__.update(kwargs)
         self._name = name
 
-    def __repr__(self) -> str:
+    def __repr__(self):
         d = self.__dict__.copy()
         del d["_name"]
-        return f"<RecordedHookCall {self._name!r}(**{d!r})>"
+        return "<ParsedCall {!r}(**{!r})>".format(self._name, d)
 
     if TYPE_CHECKING:
         # The class has undetermined attributes, this tells mypy about it.
-        def __getattr__(self, key: str): ...
+        def __getattr__(self, key):
+            raise NotImplementedError()
 
 
-@final
 class HookRecorder:
     """Record all hooks called in a plugin manager.
 
-    Hook recorders are created by :class:`Pytester`.
-
     This wraps all the hook calls in the plugin manager, recording each call
     before propagating the normal calls.
+
     """
 
-    def __init__(
-        self, pluginmanager: PytestPluginManager, *, _ispytest: bool = False
-    ) -> None:
-        check_ispytest(_ispytest)
-
+    def __init__(self, pluginmanager: PytestPluginManager) -> None:
         self._pluginmanager = pluginmanager
-        self.calls: list[RecordedHookCall] = []
-        self.ret: int | ExitCode | None = None
+        self.calls = []  # type: List[ParsedCall]
 
         def before(hook_name: str, hook_impls, kwargs) -> None:
-            self.calls.append(RecordedHookCall(hook_name, kwargs))
+            self.calls.append(ParsedCall(hook_name, kwargs))
 
         def after(outcome, hook_name: str, hook_impls, kwargs) -> None:
             pass
@@ -276,18 +226,16 @@ class HookRecorder:
     def finish_recording(self) -> None:
         self._undo_wrapping()
 
-    def getcalls(self, names: str | Iterable[str]) -> list[RecordedHookCall]:
-        """Get all recorded calls to hooks with the given names (or name)."""
+    def getcalls(self, names: Union[str, Iterable[str]]) -> List[ParsedCall]:
         if isinstance(names, str):
             names = names.split()
         return [call for call in self.calls if call._name in names]
 
-    def assert_contains(self, entries: Sequence[tuple[str, str]]) -> None:
+    def assert_contains(self, entries) -> None:
         __tracebackhide__ = True
         i = 0
         entries = list(entries)
-        # Since Python 3.13, f_locals is not a dict, but eval requires a dict.
-        backlocals = dict(sys._getframe(1).f_locals)
+        backlocals = sys._getframe(1).f_locals
         while entries:
             name, check = entries.pop(0)
             for ind, call in enumerate(self.calls[i:]):
@@ -302,65 +250,42 @@ class HookRecorder:
                     break
                 print("NONAMEMATCH", name, "with", call)
             else:
-                fail(f"could not find {name!r} check {check!r}")
+                pytest.fail("could not find {!r} check {!r}".format(name, check))
 
-    def popcall(self, name: str) -> RecordedHookCall:
+    def popcall(self, name: str) -> ParsedCall:
         __tracebackhide__ = True
         for i, call in enumerate(self.calls):
             if call._name == name:
                 del self.calls[i]
                 return call
-        lines = [f"could not find call {name!r}, in:"]
-        lines.extend([f"  {x}" for x in self.calls])
-        fail("\n".join(lines))
+        lines = ["could not find call {!r}, in:".format(name)]
+        lines.extend(["  %s" % x for x in self.calls])
+        pytest.fail("\n".join(lines))
 
-    def getcall(self, name: str) -> RecordedHookCall:
+    def getcall(self, name: str) -> ParsedCall:
         values = self.getcalls(name)
         assert len(values) == 1, (name, values)
         return values[0]
 
     # functionality for test reports
 
-    @overload
     def getreports(
         self,
-        names: Literal["pytest_collectreport"],
-    ) -> Sequence[CollectReport]: ...
-
-    @overload
-    def getreports(
-        self,
-        names: Literal["pytest_runtest_logreport"],
-    ) -> Sequence[TestReport]: ...
-
-    @overload
-    def getreports(
-        self,
-        names: str | Iterable[str] = (
-            "pytest_collectreport",
-            "pytest_runtest_logreport",
-        ),
-    ) -> Sequence[CollectReport | TestReport]: ...
-
-    def getreports(
-        self,
-        names: str | Iterable[str] = (
-            "pytest_collectreport",
-            "pytest_runtest_logreport",
-        ),
-    ) -> Sequence[CollectReport | TestReport]:
+        names: Union[
+            str, Iterable[str]
+        ] = "pytest_runtest_logreport pytest_collectreport",
+    ) -> List[TestReport]:
         return [x.report for x in self.getcalls(names)]
 
     def matchreport(
         self,
         inamepart: str = "",
-        names: str | Iterable[str] = (
-            "pytest_runtest_logreport",
-            "pytest_collectreport",
-        ),
-        when: str | None = None,
-    ) -> CollectReport | TestReport:
-        """Return a testreport whose dotted import path matches."""
+        names: Union[
+            str, Iterable[str]
+        ] = "pytest_runtest_logreport pytest_collectreport",
+        when=None,
+    ):
+        """return a testreport whose dotted import path matches"""
         values = []
         for rep in self.getreports(names=names):
             if not when and rep.when != "call" and rep.passed:
@@ -368,105 +293,82 @@ class HookRecorder:
                 continue
             if when and rep.when != when:
                 continue
-            if not inamepart or inamepart in (rep.id.path, *rep.id.names):
+            if not inamepart or inamepart in rep.nodeid.split("::"):
                 values.append(rep)
         if not values:
             raise ValueError(
-                f"could not find test report matching {inamepart!r}: "
-                "no test reports at all!"
+                "could not find test report matching %r: "
+                "no test reports at all!" % (inamepart,)
             )
         if len(values) > 1:
             raise ValueError(
-                f"found 2 or more testreports matching {inamepart!r}: {values}"
+                "found 2 or more testreports matching {!r}: {}".format(
+                    inamepart, values
+                )
             )
         return values[0]
 
-    @overload
     def getfailures(
         self,
-        names: Literal["pytest_collectreport"],
-    ) -> Sequence[CollectReport]: ...
-
-    @overload
-    def getfailures(
-        self,
-        names: Literal["pytest_runtest_logreport"],
-    ) -> Sequence[TestReport]: ...
-
-    @overload
-    def getfailures(
-        self,
-        names: str | Iterable[str] = (
-            "pytest_collectreport",
-            "pytest_runtest_logreport",
-        ),
-    ) -> Sequence[CollectReport | TestReport]: ...
-
-    def getfailures(
-        self,
-        names: str | Iterable[str] = (
-            "pytest_collectreport",
-            "pytest_runtest_logreport",
-        ),
-    ) -> Sequence[CollectReport | TestReport]:
+        names: Union[
+            str, Iterable[str]
+        ] = "pytest_runtest_logreport pytest_collectreport",
+    ) -> List[TestReport]:
         return [rep for rep in self.getreports(names) if rep.failed]
 
-    def getfailedcollections(self) -> Sequence[CollectReport]:
+    def getfailedcollections(self) -> List[TestReport]:
         return self.getfailures("pytest_collectreport")
 
     def listoutcomes(
         self,
-    ) -> tuple[
-        Sequence[TestReport],
-        Sequence[CollectReport | TestReport],
-        Sequence[CollectReport | TestReport],
-    ]:
+    ) -> Tuple[List[TestReport], List[TestReport], List[TestReport]]:
         passed = []
         skipped = []
         failed = []
-        for rep in self.getreports(
-            ("pytest_collectreport", "pytest_runtest_logreport")
-        ):
+        for rep in self.getreports("pytest_collectreport pytest_runtest_logreport"):
             if rep.passed:
                 if rep.when == "call":
-                    assert isinstance(rep, TestReport)
                     passed.append(rep)
             elif rep.skipped:
                 skipped.append(rep)
             else:
-                assert rep.failed, f"Unexpected outcome: {rep!r}"
+                assert rep.failed, "Unexpected outcome: {!r}".format(rep)
                 failed.append(rep)
         return passed, skipped, failed
 
-    def countoutcomes(self) -> list[int]:
+    def countoutcomes(self) -> List[int]:
         return [len(x) for x in self.listoutcomes()]
 
     def assertoutcome(self, passed: int = 0, skipped: int = 0, failed: int = 0) -> None:
         __tracebackhide__ = True
-        from _pytest.pytester_assertions import assertoutcome
 
         outcomes = self.listoutcomes()
-        assertoutcome(
-            outcomes,
-            passed=passed,
-            skipped=skipped,
-            failed=failed,
-        )
+        realpassed, realskipped, realfailed = outcomes
+        obtained = {
+            "passed": len(realpassed),
+            "skipped": len(realskipped),
+            "failed": len(realfailed),
+        }
+        expected = {"passed": passed, "skipped": skipped, "failed": failed}
+        assert obtained == expected, outcomes
 
     def clear(self) -> None:
         self.calls[:] = []
 
 
-@fixture
-def linecomp() -> LineComp:
-    """A :class: `LineComp` instance for checking that an input linearly
-    contains a sequence of strings."""
+@pytest.fixture
+def linecomp() -> "LineComp":
+    """
+    A :class: `LineComp` instance for checking that an input linearly
+    contains a sequence of strings.
+    """
     return LineComp()
 
 
-@fixture(name="LineMatcher")
-def LineMatcher_fixture(request: FixtureRequest) -> type[LineMatcher]:
-    """A reference to the :class: `LineMatcher`.
+@pytest.fixture(name="LineMatcher")
+def LineMatcher_fixture(request: FixtureRequest) -> "Type[LineMatcher]":
+    """
+    A reference to the :class: `LineMatcher`.
 
     This is instantiable with a list of lines (without their trailing newlines).
     This is useful for testing large texts, such as the output of commands.
@@ -474,25 +376,20 @@ def LineMatcher_fixture(request: FixtureRequest) -> type[LineMatcher]:
     return LineMatcher
 
 
-@fixture
-def pytester(
-    request: FixtureRequest, tmp_path_factory: TempPathFactory, monkeypatch: MonkeyPatch
-) -> Pytester:
+@pytest.fixture
+def testdir(request: FixtureRequest, tmpdir_factory: TempdirFactory) -> "Testdir":
     """
-    Facilities to write tests/configuration files, execute pytest in isolation, and match
-    against expected output, perfect for black-box testing of pytest plugins.
+    A :class: `TestDir` instance, that can be used to run and test pytest itself.
 
-    It attempts to isolate the test run from external factors as much as possible, modifying
-    the current working directory to ``path`` and environment variables during initialization.
+    It is particularly useful for testing plugins. It is similar to the `tmpdir` fixture
+    but provides methods which aid in testing pytest itself.
 
-    It is particularly useful for testing plugins. It is similar to the :fixture:`tmp_path`
-    fixture but provides methods which aid in testing pytest itself.
     """
-    return Pytester(request, tmp_path_factory, monkeypatch, _ispytest=True)
+    return Testdir(request, tmpdir_factory)
 
 
-@fixture
-def _sys_snapshot() -> Generator[None]:
+@pytest.fixture
+def _sys_snapshot() -> Generator[None, None, None]:
     snappaths = SysPathsSnapshot()
     snapmods = SysModulesSnapshot()
     yield
@@ -500,8 +397,8 @@ def _sys_snapshot() -> Generator[None]:
     snappaths.restore()
 
 
-@fixture
-def _config_for_test() -> Generator[Config]:
+@pytest.fixture
+def _config_for_test() -> Generator[Config, None, None]:
     from _pytest.config import get_config
 
     config = get_config()
@@ -509,52 +406,49 @@ def _config_for_test() -> Generator[Config]:
     config._ensure_unconfigure()  # cleanup, e.g. capman closing tmpfiles.
 
 
-# Regex to match the session duration string in the summary: "74.34s".
+# regex to match the session duration string in the summary: "74.34s"
 rex_session_duration = re.compile(r"\d+\.\d\ds")
-# Regex to match all the counts and phrases in the summary line: "34 passed, 111 skipped".
+# regex to match all the counts and phrases in the summary line: "34 passed, 111 skipped"
 rex_outcome = re.compile(r"(\d+) (\w+)")
 
 
-@final
 class RunResult:
-    """The result of running a command from :class:`~pytest.Pytester`."""
+    """The result of running a command."""
 
     def __init__(
         self,
-        ret: int | ExitCode,
-        outlines: list[str],
-        errlines: list[str],
+        ret: Union[int, ExitCode],
+        outlines: List[str],
+        errlines: List[str],
         duration: float,
     ) -> None:
         try:
-            self.ret: int | ExitCode = ExitCode(ret)
-            """The return value."""
+            self.ret = pytest.ExitCode(ret)  # type: Union[int, ExitCode]
+            """the return value"""
         except ValueError:
             self.ret = ret
         self.outlines = outlines
-        """List of lines captured from stdout."""
+        """list of lines captured from stdout"""
         self.errlines = errlines
-        """List of lines captured from stderr."""
+        """list of lines captured from stderr"""
         self.stdout = LineMatcher(outlines)
-        """:class:`~pytest.LineMatcher` of stdout.
+        """:class:`LineMatcher` of stdout.
 
-        Use e.g. :func:`str(stdout) <pytest.LineMatcher.__str__()>` to reconstruct stdout, or the commonly used
-        :func:`stdout.fnmatch_lines() <pytest.LineMatcher.fnmatch_lines()>` method.
+        Use e.g. :func:`stdout.str() <LineMatcher.str()>` to reconstruct stdout, or the commonly used
+        :func:`stdout.fnmatch_lines() <LineMatcher.fnmatch_lines()>` method.
         """
         self.stderr = LineMatcher(errlines)
-        """:class:`~pytest.LineMatcher` of stderr."""
+        """:class:`LineMatcher` of stderr"""
         self.duration = duration
-        """Duration in seconds."""
+        """duration in seconds"""
 
     def __repr__(self) -> str:
         return (
-            f"<RunResult ret={self.ret!s} "
-            f"len(stdout.lines)={len(self.stdout.lines)} "
-            f"len(stderr.lines)={len(self.stderr.lines)} "
-            f"duration={self.duration:.2f}s>"
+            "<RunResult ret=%s len(stdout.lines)=%d len(stderr.lines)=%d duration=%.2fs>"
+            % (self.ret, len(self.stdout.lines), len(self.stderr.lines), self.duration)
         )
 
-    def parseoutcomes(self) -> dict[str, int]:
+    def parseoutcomes(self) -> Dict[str, int]:
         """Return a dictionary of outcome noun -> count from parsing the terminal
         output that the test process produced.
 
@@ -562,22 +456,19 @@ class RunResult:
 
             ======= 1 failed, 1 passed, 1 warning, 1 error in 0.13s ====
 
-        Will return ``{"failed": 1, "passed": 1, "warnings": 1, "errors": 1}``.
-
-        This method parses pytest's standard terminal summary. Plugins that
-        modify or remove that summary can make the outcomes unavailable.
+        Will return ``{"failed": 1, "passed": 1, "warnings": 1, "errors": 1}``
         """
         return self.parse_summary_nouns(self.outlines)
 
     @classmethod
-    def parse_summary_nouns(cls, lines) -> dict[str, int]:
-        """Extract the nouns from a pytest terminal summary line.
+    def parse_summary_nouns(cls, lines) -> Dict[str, int]:
+        """Extracts the nouns from a pytest terminal summary line.
 
         It always returns the plural noun for consistency::
 
             ======= 1 failed, 1 passed, 1 warning, 1 error in 0.13s ====
 
-        Will return ``{"failed": 1, "passed": 1, "warnings": 1, "errors": 1}``.
+        Will return ``{"failed": 1, "passed": 1, "warnings": 1, "errors": 1}``
         """
         for line in reversed(lines):
             if rex_session_duration.search(line):
@@ -585,13 +476,7 @@ class RunResult:
                 ret = {noun: int(count) for (count, noun) in outcomes}
                 break
         else:
-            raise ValueError(
-                "Pytest terminal summary report not found. "
-                "Plugins that modify pytest's terminal output can break outcome "
-                "parsing. Disable the plugin for the test run, for example with "
-                "`-p no:<plugin>`, or disable plugin autoloading with "
-                "`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`."
-            )
+            raise ValueError("Pytest terminal summary report not found")
 
         to_plural = {
             "warning": "warnings",
@@ -607,37 +492,42 @@ class RunResult:
         errors: int = 0,
         xpassed: int = 0,
         xfailed: int = 0,
-        warnings: int | None = None,
-        deselected: int | None = None,
     ) -> None:
-        """
-        Assert that the specified outcomes appear with the respective
+        """Assert that the specified outcomes appear with the respective
         numbers (0 means it didn't occur) in the text output from a test run.
-
-        ``warnings`` and ``deselected`` are only checked if not None.
-
-        This method requires pytest's standard terminal summary; see
-        :meth:`parseoutcomes`.
         """
         __tracebackhide__ = True
-        from _pytest.pytester_assertions import assert_outcomes
 
-        outcomes = self.parseoutcomes()
-        assert_outcomes(
-            outcomes,
-            passed=passed,
-            skipped=skipped,
-            failed=failed,
-            errors=errors,
-            xpassed=xpassed,
-            xfailed=xfailed,
-            warnings=warnings,
-            deselected=deselected,
-        )
+        d = self.parseoutcomes()
+        obtained = {
+            "passed": d.get("passed", 0),
+            "skipped": d.get("skipped", 0),
+            "failed": d.get("failed", 0),
+            "errors": d.get("errors", 0),
+            "xpassed": d.get("xpassed", 0),
+            "xfailed": d.get("xfailed", 0),
+        }
+        expected = {
+            "passed": passed,
+            "skipped": skipped,
+            "failed": failed,
+            "errors": errors,
+            "xpassed": xpassed,
+            "xfailed": xfailed,
+        }
+        assert obtained == expected
+
+
+class CwdSnapshot:
+    def __init__(self) -> None:
+        self.__saved = os.getcwd()
+
+    def restore(self) -> None:
+        os.chdir(self.__saved)
 
 
 class SysModulesSnapshot:
-    def __init__(self, preserve: Callable[[str], bool] | None = None) -> None:
+    def __init__(self, preserve: Optional[Callable[[str], bool]] = None) -> None:
         self.__preserve = preserve
         self.__saved = dict(sys.modules)
 
@@ -658,134 +548,110 @@ class SysPathsSnapshot:
         sys.path[:], sys.meta_path[:] = self.__saved
 
 
-_FileContent = tuple[str | bytes, ...] | list[str | bytes] | str | bytes
+class Testdir:
+    """Temporary test directory with tools to test/run pytest itself.
 
+    This is based on the ``tmpdir`` fixture but provides a number of methods
+    which aid with testing pytest itself.  Unless :py:meth:`chdir` is used all
+    methods will use :py:attr:`tmpdir` as their current working directory.
 
-@final
-class Pytester:
-    """
-    Facilities to write tests/configuration files, execute pytest in isolation, and match
-    against expected output, perfect for black-box testing of pytest plugins.
+    Attributes:
 
-    It attempts to isolate the test run from external factors as much as possible, modifying
-    the current working directory to :attr:`path` and environment variables during initialization.
+    :ivar tmpdir: The :py:class:`py.path.local` instance of the temporary directory.
+
+    :ivar plugins: A list of plugins to use with :py:meth:`parseconfig` and
+       :py:meth:`runpytest`.  Initially this is an empty list but plugins can
+       be added to the list.  The type of items to add to the list depends on
+       the method using them so refer to them for details.
+
     """
 
     __test__ = False
 
-    CLOSE_STDIN: Final = NOTSET
+    CLOSE_STDIN = object
 
     class TimeoutExpired(Exception):
         pass
 
-    def __init__(
-        self,
-        request: FixtureRequest,
-        tmp_path_factory: TempPathFactory,
-        monkeypatch: MonkeyPatch,
-        *,
-        _ispytest: bool = False,
-    ) -> None:
-        check_ispytest(_ispytest)
-        self._request = request
-        self._mod_collections: WeakKeyDictionary[Collector, list[Item | Collector]] = (
+    def __init__(self, request: FixtureRequest, tmpdir_factory: TempdirFactory) -> None:
+        self.request = request
+        self._mod_collections = (
             WeakKeyDictionary()
-        )
+        )  # type: WeakKeyDictionary[Module, List[Union[Item, Collector]]]
         if request.function:
-            name: str = request.function.__name__
+            name = request.function.__name__  # type: str
         else:
             name = request.node.name
         self._name = name
-        self._path: Path = tmp_path_factory.mktemp(name, numbered=True)
-        #: A list of plugins to use with :py:meth:`parseconfig` and
-        #: :py:meth:`runpytest`. Initially this is an empty list but plugins can
-        #: be added to the list.
-        #:
-        #: When running in subprocess mode, specify plugins by name (str) - adding
-        #: plugin objects directly is not supported.
-        self.plugins: list[str | _PluggyPlugin] = []
+        self.tmpdir = tmpdir_factory.mktemp(name, numbered=True)
+        self.test_tmproot = tmpdir_factory.mktemp("tmp-" + name, numbered=True)
+        self.plugins = []  # type: List[Union[str, _PluggyPlugin]]
+        self._cwd_snapshot = CwdSnapshot()
         self._sys_path_snapshot = SysPathsSnapshot()
         self._sys_modules_snapshot = self.__take_sys_modules_snapshot()
-        self._request.addfinalizer(self._finalize)
-        self._method = self._request.config.getoption("--runpytest")
-        self._test_tmproot = tmp_path_factory.mktemp(f"tmp-{name}", numbered=True)
-
-        self._monkeypatch = mp = monkeypatch
         self.chdir()
-        mp.setenv("PYTEST_DEBUG_TEMPROOT", str(self._test_tmproot))
+        self.request.addfinalizer(self.finalize)
+        self._method = self.request.config.getoption("--runpytest")
+
+        mp = self.monkeypatch = MonkeyPatch()
+        mp.setenv("PYTEST_DEBUG_TEMPROOT", str(self.test_tmproot))
         # Ensure no unexpected caching via tox.
         mp.delenv("TOX_ENV_DIR", raising=False)
         # Discard outer pytest options.
         mp.delenv("PYTEST_ADDOPTS", raising=False)
         # Ensure no user config is used.
-        tmphome = str(self.path)
+        tmphome = str(self.tmpdir)
         mp.setenv("HOME", tmphome)
         mp.setenv("USERPROFILE", tmphome)
         # Do not use colors for inner runs by default.
         mp.setenv("PY_COLORS", "0")
 
-    @property
-    def path(self) -> Path:
-        """Temporary directory path used to create files/run tests from, etc."""
-        return self._path
-
     def __repr__(self) -> str:
-        return f"<Pytester {self.path!r}>"
+        return "<Testdir {!r}>".format(self.tmpdir)
 
-    def _finalize(self) -> None:
-        """
-        Clean up global state artifacts.
+    def __str__(self) -> str:
+        return str(self.tmpdir)
+
+    def finalize(self) -> None:
+        """Clean up global state artifacts.
 
         Some methods modify the global interpreter state and this tries to
-        clean this up. It does not remove the temporary directory however so
+        clean this up.  It does not remove the temporary directory however so
         it can be looked at after the test run has finished.
+
         """
         self._sys_modules_snapshot.restore()
         self._sys_path_snapshot.restore()
+        self._cwd_snapshot.restore()
+        self.monkeypatch.undo()
 
     def __take_sys_modules_snapshot(self) -> SysModulesSnapshot:
-        # Some zope modules used by twisted-related tests keep internal state
+        # some zope modules used by twisted-related tests keep internal state
         # and can't be deleted; we had some trouble in the past with
-        # `zope.interface` for example.
-        #
-        # Preserve readline due to https://bugs.python.org/issue41033.
-        # pexpect issues a SIGWINCH.
+        # `zope.interface` for example
         def preserve_module(name):
-            return name.startswith(("zope", "readline"))
+            return name.startswith("zope")
 
         return SysModulesSnapshot(preserve=preserve_module)
 
     def make_hook_recorder(self, pluginmanager: PytestPluginManager) -> HookRecorder:
-        """Create a new :class:`HookRecorder` for a :class:`PytestPluginManager`."""
-        pluginmanager.reprec = reprec = HookRecorder(pluginmanager, _ispytest=True)  # type: ignore[attr-defined]
-        self._request.addfinalizer(reprec.finish_recording)
+        """Create a new :py:class:`HookRecorder` for a PluginManager."""
+        pluginmanager.reprec = reprec = HookRecorder(pluginmanager)
+        self.request.addfinalizer(reprec.finish_recording)
         return reprec
 
     def chdir(self) -> None:
         """Cd into the temporary directory.
 
         This is done automatically upon instantiation.
-        """
-        self._monkeypatch.chdir(self.path)
 
-    def _makefile(
-        self,
-        ext: str,
-        lines: Sequence[Any | bytes],
-        files: Mapping[str, _FileContent],
-        encoding: str = "utf-8",
-    ) -> Path:
+        """
+        self.tmpdir.chdir()
+
+    def _makefile(self, ext: str, lines, files, encoding: str = "utf-8"):
         items = list(files.items())
 
-        if ext is None:
-            raise TypeError("ext must not be None")
-
-        if ext and not ext.startswith("."):
-            raise ValueError(
-                f"pytester.makefile expects a file extension, try .{ext} instead of {ext}"
-            )
-
-        def to_text(s: Any | bytes) -> str:
+        def to_text(s):
             return s.decode(encoding) if isinstance(s, bytes) else str(s)
 
         if lines:
@@ -795,92 +661,58 @@ class Pytester:
 
         ret = None
         for basename, value in items:
-            p = self.path.joinpath(basename).with_suffix(ext)
-            p.parent.mkdir(parents=True, exist_ok=True)
+            p = self.tmpdir.join(basename).new(ext=ext)
+            p.dirpath().ensure_dir()
             source_ = Source(value)
             source = "\n".join(to_text(line) for line in source_.lines)
-            p.write_text(source.strip(), encoding=encoding)
+            p.write(source.strip().encode(encoding), "wb")
             if ret is None:
                 ret = p
-        assert ret is not None
         return ret
 
-    def makefile(self, ext: str, *args: str, **kwargs: str) -> Path:
-        r"""Create new text file(s) in the test directory.
+    def makefile(self, ext: str, *args: str, **kwargs):
+        r"""Create new file(s) in the testdir.
 
-        :param ext:
-            The extension the file(s) should use, including the dot, e.g. `.py`.
-        :param args:
-            All args are treated as strings and joined using newlines.
-            The result is written as contents to the file.  The name of the
-            file is based on the test function requesting this fixture.
-        :param kwargs:
-            Each keyword is the name of a file, while the value of it will
-            be written as contents of the file.
-        :returns:
-            The first created file.
+        :param str ext: The extension the file(s) should use, including the dot, e.g. `.py`.
+        :param list[str] args: All args will be treated as strings and joined using newlines.
+           The result will be written as contents to the file.  The name of the
+           file will be based on the test function requesting this fixture.
+        :param kwargs: Each keyword is the name of a file, while the value of it will
+           be written as contents of the file.
 
         Examples:
 
         .. code-block:: python
 
-            pytester.makefile(".txt", "line1", "line2")
+            testdir.makefile(".txt", "line1", "line2")
 
-            pytester.makefile(".ini", pytest="[pytest]\naddopts=-rs\n")
+            testdir.makefile(".ini", pytest="[pytest]\naddopts=-rs\n")
 
-        To create binary files, use :meth:`pathlib.Path.write_bytes` directly:
-
-        .. code-block:: python
-
-            filename = pytester.path.joinpath("foo.bin")
-            filename.write_bytes(b"...")
         """
         return self._makefile(ext, args, kwargs)
 
-    def makeconftest(self, source: str) -> Path:
-        """Write a conftest.py file.
-
-        :param source: The contents.
-        :returns: The conftest.py file.
-        """
+    def makeconftest(self, source):
+        """Write a contest.py file with 'source' as contents."""
         return self.makepyfile(conftest=source)
 
-    def makeini(self, source: str) -> Path:
-        """Write a tox.ini file.
-
-        :param source: The contents.
-        :returns: The tox.ini file.
-        """
+    def makeini(self, source):
+        """Write a tox.ini file with 'source' as contents."""
         return self.makefile(".ini", tox=source)
 
-    def maketoml(self, source: str) -> Path:
-        """Write a pytest.toml file.
-
-        :param source: The contents.
-        :returns: The pytest.toml file.
-
-        .. versionadded:: 9.0
-        """
-        return self.makefile(".toml", pytest=source)
-
-    def getinicfg(self, source: str) -> SectionWrapper:
+    def getinicfg(self, source) -> IniConfig:
         """Return the pytest section from the tox.ini config file."""
         p = self.makeini(source)
-        return IniConfig(str(p))["pytest"]
+        return IniConfig(p)["pytest"]
 
-    def makepyprojecttoml(self, source: str) -> Path:
-        """Write a pyproject.toml file.
-
-        :param source: The contents.
-        :returns: The pyproject.ini file.
+    def makepyprojecttoml(self, source):
+        """Write a pyproject.toml file with 'source' as contents.
 
         .. versionadded:: 6.0
         """
         return self.makefile(".toml", pyproject=source)
 
-    def makepyfile(self, *args: _FileContent, **kwargs: _FileContent) -> Path:
+    def makepyfile(self, *args, **kwargs):
         r"""Shortcut for .makefile() with a .py extension.
-
         Defaults to the test name with a '.py' extension, e.g test_foobar.py, overwriting
         existing files.
 
@@ -888,19 +720,18 @@ class Pytester:
 
         .. code-block:: python
 
-            def test_something(pytester):
-                # Initial file is created test_something.py.
-                pytester.makepyfile("foobar")
-                # To create multiple files, pass kwargs accordingly.
-                pytester.makepyfile(custom="foobar")
-                # At this point, both 'test_something.py' & 'custom.py' exist in the test directory.
+            def test_something(testdir):
+                # initial file is created test_something.py
+                testdir.makepyfile("foobar")
+                # to create multiple files, pass kwargs accordingly
+                testdir.makepyfile(custom="foobar")
+                # at this point, both 'test_something.py' & 'custom.py' exist in the test directory
 
         """
         return self._makefile(".py", args, kwargs)
 
-    def maketxtfile(self, *args: _FileContent, **kwargs: _FileContent) -> Path:
+    def maketxtfile(self, *args, **kwargs):
         r"""Shortcut for .makefile() with a .txt extension.
-
         Defaults to the test name with a '.txt' extension, e.g test_foobar.txt, overwriting
         existing files.
 
@@ -908,202 +739,189 @@ class Pytester:
 
         .. code-block:: python
 
-            def test_something(pytester):
-                # Initial file is created test_something.txt.
-                pytester.maketxtfile("foobar")
-                # To create multiple files, pass kwargs accordingly.
-                pytester.maketxtfile(custom="foobar")
-                # At this point, both 'test_something.txt' & 'custom.txt' exist in the test directory.
+            def test_something(testdir):
+                # initial file is created test_something.txt
+                testdir.maketxtfile("foobar")
+                # to create multiple files, pass kwargs accordingly
+                testdir.maketxtfile(custom="foobar")
+                # at this point, both 'test_something.txt' & 'custom.txt' exist in the test directory
 
         """
         return self._makefile(".txt", args, kwargs)
 
-    def syspathinsert(self, path: str | os.PathLike[str] | None = None) -> None:
-        """Prepend a directory to sys.path, defaults to :attr:`path`.
+    def syspathinsert(self, path=None) -> None:
+        """Prepend a directory to sys.path, defaults to :py:attr:`tmpdir`.
 
         This is undone automatically when this object dies at the end of each
         test.
-
-        :param path:
-            The path.
         """
         if path is None:
-            path = self.path
+            path = self.tmpdir
 
-        self._monkeypatch.syspath_prepend(str(path))
+        self.monkeypatch.syspath_prepend(str(path))
 
-    def mkdir(self, name: str | os.PathLike[str]) -> Path:
-        """Create a new (sub)directory.
+    def mkdir(self, name) -> py.path.local:
+        """Create a new (sub)directory."""
+        return self.tmpdir.mkdir(name)
 
-        :param name:
-            The name of the directory, relative to the pytester path.
-        :returns:
-            The created directory.
-        :rtype: pathlib.Path
-        """
-        p = self.path / name
-        p.mkdir()
-        return p
-
-    def mkpydir(self, name: str | os.PathLike[str]) -> Path:
+    def mkpydir(self, name) -> py.path.local:
         """Create a new python package.
 
         This creates a (sub)directory with an empty ``__init__.py`` file so it
-        gets recognised as a Python package.
+        gets recognised as a python package.
+
         """
-        p = self.path / name
-        p.mkdir()
-        p.joinpath("__init__.py").touch()
+        p = self.mkdir(name)
+        p.ensure("__init__.py")
         return p
 
-    def copy_example(self, name: str | None = None) -> Path:
+    def copy_example(self, name=None) -> py.path.local:
         """Copy file from project's directory into the testdir.
 
-        :param name:
-            The name of the file to copy.
-        :return:
-            Path to the copied directory (inside ``self.path``).
-        :rtype: pathlib.Path
-        """
-        example_dir_ = self._request.config.getini("pytester_example_dir")
-        if example_dir_ is None:
-            raise ValueError("pytester_example_dir is unset, can't copy examples")
-        example_dir: Path = self._request.config.rootpath / example_dir_
+        :param str name: The name of the file to copy.
+        :return: path to the copied directory (inside ``self.tmpdir``).
 
-        for extra_element in self._request.node.iter_markers("pytester_example_path"):
+        """
+        import warnings
+        from _pytest.warning_types import PYTESTER_COPY_EXAMPLE
+
+        warnings.warn(PYTESTER_COPY_EXAMPLE, stacklevel=2)
+        example_dir = self.request.config.getini("pytester_example_dir")
+        if example_dir is None:
+            raise ValueError("pytester_example_dir is unset, can't copy examples")
+        example_dir = self.request.config.rootdir.join(example_dir)
+
+        for extra_element in self.request.node.iter_markers("pytester_example_path"):
             assert extra_element.args
-            example_dir = example_dir.joinpath(*extra_element.args)
+            example_dir = example_dir.join(*extra_element.args)
 
         if name is None:
             func_name = self._name
             maybe_dir = example_dir / func_name
             maybe_file = example_dir / (func_name + ".py")
 
-            if maybe_dir.is_dir():
+            if maybe_dir.isdir():
                 example_path = maybe_dir
-            elif maybe_file.is_file():
+            elif maybe_file.isfile():
                 example_path = maybe_file
             else:
                 raise LookupError(
-                    f"{func_name} can't be found as module or package in {example_dir}"
+                    "{} cant be found as module or package in {}".format(
+                        func_name, example_dir.bestrelpath(self.request.config.rootdir)
+                    )
                 )
         else:
-            example_path = example_dir.joinpath(name)
+            example_path = example_dir.join(name)
 
-        if example_path.is_dir() and not example_path.joinpath("__init__.py").is_file():
-            shutil.copytree(example_path, self.path, symlinks=True, dirs_exist_ok=True)
-            return self.path
-        elif example_path.is_file():
-            result = self.path.joinpath(example_path.name)
-            shutil.copy(example_path, result)
+        if example_path.isdir() and not example_path.join("__init__.py").isfile():
+            example_path.copy(self.tmpdir)
+            return self.tmpdir
+        elif example_path.isfile():
+            result = self.tmpdir.join(example_path.basename)
+            example_path.copy(result)
             return result
         else:
             raise LookupError(
-                f'example "{example_path}" is not found as a file or directory'
+                'example "{}" is not found as a file or directory'.format(example_path)
             )
 
-    def getnode(self, config: Config, arg: str | os.PathLike[str]) -> Collector | Item:
-        """Get the collection node of a file.
+    Session = Session
 
-        :param config:
-           A pytest config.
-           See :py:meth:`parseconfig` and :py:meth:`parseconfigure` for creating it.
-        :param arg:
-            Path to the file.
-        :returns:
-            The node.
+    def getnode(self, config: Config, arg):
+        """Return the collection node of a file.
+
+        :param config: :py:class:`_pytest.config.Config` instance, see
+           :py:meth:`parseconfig` and :py:meth:`parseconfigure` to create the
+           configuration
+
+        :param arg: a :py:class:`py.path.local` instance of the file
+
         """
         session = Session.from_config(config)
         assert "::" not in str(arg)
-        p = Path(os.path.abspath(arg))
+        p = py.path.local(arg)
         config.hook.pytest_sessionstart(session=session)
         res = session.perform_collect([str(p)], genitems=False)[0]
         config.hook.pytest_sessionfinish(session=session, exitstatus=ExitCode.OK)
         return res
 
-    def getpathnode(self, path: str | os.PathLike[str]) -> Collector | Item:
+    def getpathnode(self, path):
         """Return the collection node of a file.
 
         This is like :py:meth:`getnode` but uses :py:meth:`parseconfigure` to
         create the (configured) pytest Config instance.
 
-        :param path:
-            Path to the file.
-        :returns:
-            The node.
+        :param path: a :py:class:`py.path.local` instance of the file
+
         """
-        path = Path(path)
         config = self.parseconfigure(path)
         session = Session.from_config(config)
-        x = bestrelpath(session.path, path)
+        x = session.fspath.bestrelpath(path)
         config.hook.pytest_sessionstart(session=session)
         res = session.perform_collect([x], genitems=False)[0]
         config.hook.pytest_sessionfinish(session=session, exitstatus=ExitCode.OK)
         return res
 
-    def genitems(self, colitems: Sequence[Item | Collector]) -> list[Item]:
+    def genitems(self, colitems: Sequence[Union[Item, Collector]]) -> List[Item]:
         """Generate all test items from a collection node.
 
         This recurses into the collection node and returns a list of all the
         test items contained within.
 
-        :param colitems:
-            The collection nodes.
-        :returns:
-            The collected items.
         """
         session = colitems[0].session
-        result: list[Item] = []
+        result = []  # type: List[Item]
         for colitem in colitems:
             result.extend(session.genitems(colitem))
         return result
 
-    def runitem(self, source: str) -> Any:
+    def runitem(self, source):
         """Run the "test_func" Item.
 
         The calling test instance (class containing the test method) must
         provide a ``.getrunner()`` method which should return a runner which
         can run the test protocol for a single item, e.g.
-        ``_pytest.runner.runtestprotocol``.
+        :py:func:`_pytest.runner.runtestprotocol`.
+
         """
         # used from runner functional tests
         item = self.getitem(source)
         # the test class where we are called from wants to provide the runner
-        testclassinstance = self._request.instance
+        testclassinstance = self.request.instance
         runner = testclassinstance.getrunner()
         return runner(item)
 
-    def inline_runsource(self, source: str, *cmdlineargs) -> HookRecorder:
+    def inline_runsource(self, source, *cmdlineargs):
         """Run a test module in process using ``pytest.main()``.
 
         This run writes "source" into a temporary file and runs
         ``pytest.main()`` on it, returning a :py:class:`HookRecorder` instance
         for the result.
 
-        :param source: The source code of the test module.
-        :param cmdlineargs: Any extra command line arguments to use.
+        :param source: the source code of the test module
+
+        :param cmdlineargs: any extra command line arguments to use
+
+        :return: :py:class:`HookRecorder` instance of the result
+
         """
         p = self.makepyfile(source)
-        values = [*list(cmdlineargs), p]
+        values = list(cmdlineargs) + [p]
         return self.inline_run(*values)
 
-    def inline_genitems(self, *args) -> tuple[list[Item], HookRecorder]:
-        """Run ``pytest.main(['--collect-only'])`` in-process.
+    def inline_genitems(self, *args):
+        """Run ``pytest.main(['--collectonly'])`` in-process.
 
         Runs the :py:func:`pytest.main` function to run all of pytest inside
         the test process itself like :py:meth:`inline_run`, but returns a
         tuple of the collected items and a :py:class:`HookRecorder` instance.
+
         """
         rec = self.inline_run("--collect-only", *args)
         items = [x.item for x in rec.getcalls("pytest_itemcollected")]
         return items, rec
 
-    def inline_run(
-        self,
-        *args: str | os.PathLike[str],
-        plugins=(),
-        no_reraise_ctrlc: bool = False,
-    ) -> HookRecorder:
+    def inline_run(self, *args, plugins=(), no_reraise_ctrlc: bool = False):
         """Run ``pytest.main()`` in-process, returning a HookRecorder.
 
         Runs the :py:func:`pytest.main` function to run all of pytest inside
@@ -1112,16 +930,15 @@ class Pytester:
         from that run than can be done by matching stdout/stderr from
         :py:meth:`runpytest`.
 
-        :param args:
-            Command line arguments to pass to :py:func:`pytest.main`.
-        :param plugins:
-            Extra plugin instances the ``pytest.main()`` instance should use.
-        :param no_reraise_ctrlc:
-            Typically we reraise keyboard interrupts from the child run. If
-            True, the KeyboardInterrupt exception is captured.
-        """
-        from _pytest.unraisableexception import gc_collect_iterations_key
+        :param args: command line arguments to pass to :py:func:`pytest.main`
 
+        :kwarg plugins: extra plugin instances the ``pytest.main()`` instance should use.
+
+        :kwarg no_reraise_ctrlc: typically we reraise keyboard interrupts from the child run. If
+            True, the KeyboardInterrupt exception is captured.
+
+        :return: a :py:class:`HookRecorder` instance
+        """
         # (maybe a cpython bug?) the importlib cache sometimes isn't updated
         # properly between file creation and inline_run (especially if imports
         # are interspersed with file creation)
@@ -1145,17 +962,12 @@ class Pytester:
 
             rec = []
 
-            class PytesterHelperPlugin:
-                @staticmethod
-                def pytest_configure(config: Config) -> None:
+            class Collect:
+                def pytest_configure(x, config: Config) -> None:
                     rec.append(self.make_hook_recorder(config.pluginmanager))
 
-                    # The unraisable plugin GC collect slows down inline
-                    # pytester runs too much.
-                    config.stash[gc_collect_iterations_key] = 0
-
-            plugins.append(PytesterHelperPlugin())
-            ret = main([str(x) for x in args], plugins=plugins)
+            plugins.append(Collect())
+            ret = pytest.main(list(args), plugins=plugins)
             if len(rec) == 1:
                 reprec = rec.pop()
             else:
@@ -1163,10 +975,10 @@ class Pytester:
                 class reprec:  # type: ignore
                     pass
 
-            reprec.ret = ret
+            reprec.ret = ret  # type: ignore[attr-defined]
 
-            # Typically we reraise keyboard interrupts from the child run
-            # because it's our user requesting interruption of the testing.
+            # typically we reraise keyboard interrupts from the child run
+            # because it's our user requesting interruption of the testing
             if ret == ExitCode.INTERRUPTED and not no_reraise_ctrlc:
                 calls = reprec.getcalls("pytest_keyboard_interrupt")
                 if calls and calls[-1].excinfo.type == KeyboardInterrupt:
@@ -1176,16 +988,15 @@ class Pytester:
             for finalizer in finalizers:
                 finalizer()
 
-    def runpytest_inprocess(
-        self, *args: str | os.PathLike[str], **kwargs: Any
-    ) -> RunResult:
+    def runpytest_inprocess(self, *args, **kwargs) -> RunResult:
         """Return result of running pytest in-process, providing a similar
-        interface to what self.runpytest() provides."""
+        interface to what self.runpytest() provides.
+        """
         syspathinsert = kwargs.pop("syspathinsert", False)
 
         if syspathinsert:
             self.syspathinsert()
-        instant = timing.Instant()
+        now = timing.time()
         capture = _get_multicapture("sys")
         capture.start_capturing()
         try:
@@ -1213,146 +1024,135 @@ class Pytester:
             sys.stdout.write(out)
             sys.stderr.write(err)
 
-        assert reprec.ret is not None
         res = RunResult(
-            reprec.ret, out.splitlines(), err.splitlines(), instant.elapsed().seconds
+            reprec.ret, out.splitlines(), err.splitlines(), timing.time() - now
         )
         res.reprec = reprec  # type: ignore
         return res
 
-    def runpytest(self, *args: str | os.PathLike[str], **kwargs: Any) -> RunResult:
+    def runpytest(self, *args, **kwargs) -> RunResult:
         """Run pytest inline or in a subprocess, depending on the command line
-        option "--runpytest" and return a :py:class:`~pytest.RunResult`."""
-        new_args = self._ensure_basetemp(args)
-        if self._method == "inprocess":
-            return self.runpytest_inprocess(*new_args, **kwargs)
-        elif self._method == "subprocess":
-            return self.runpytest_subprocess(*new_args, **kwargs)
-        raise RuntimeError(f"Unrecognized runpytest option: {self._method}")
+        option "--runpytest" and return a :py:class:`RunResult`.
 
-    def _ensure_basetemp(
-        self, args: Sequence[str | os.PathLike[str]]
-    ) -> list[str | os.PathLike[str]]:
-        new_args = list(args)
-        for x in new_args:
+        """
+        args = self._ensure_basetemp(args)
+        if self._method == "inprocess":
+            return self.runpytest_inprocess(*args, **kwargs)
+        elif self._method == "subprocess":
+            return self.runpytest_subprocess(*args, **kwargs)
+        raise RuntimeError("Unrecognized runpytest option: {}".format(self._method))
+
+    def _ensure_basetemp(self, args):
+        args = list(args)
+        for x in args:
             if str(x).startswith("--basetemp"):
                 break
         else:
-            # Use a basetemp private to this Pytester instance. A basetemp
-            # shared by all pytester tests is wiped when each inner session
-            # starts, so inner runs of different tests would reuse the same
-            # numbered tmp_path directories and delete the ones an earlier
-            # (possibly failing) test left behind (#12731).
-            new_args.append("--basetemp={}".format(self._test_tmproot / "basetemp"))
-        return new_args
+            args.append("--basetemp=%s" % self.tmpdir.dirpath("basetemp"))
+        return args
 
-    def parseconfig(self, *args: str | os.PathLike[str]) -> Config:
-        """Return a new pytest :class:`pytest.Config` instance from given
-        commandline args.
+    def parseconfig(self, *args) -> Config:
+        """Return a new pytest Config instance from given commandline args.
 
-        This invokes the pytest bootstrapping code in _pytest.config to create a
-        new :py:class:`pytest.PytestPluginManager` and call the
-        :hook:`pytest_cmdline_parse` hook to create a new :class:`pytest.Config`
-        instance.
+        This invokes the pytest bootstrapping code in _pytest.config to create
+        a new :py:class:`_pytest.core.PluginManager` and call the
+        pytest_cmdline_parse hook to create a new
+        :py:class:`_pytest.config.Config` instance.
 
-        If :attr:`plugins` has been populated they should be plugin modules
-        to be registered with the plugin manager.
+        If :py:attr:`plugins` has been populated they should be plugin modules
+        to be registered with the PluginManager.
+
         """
+        args = self._ensure_basetemp(args)
+
         import _pytest.config
 
-        new_args = [str(x) for x in self._ensure_basetemp(args)]
-
-        config = _pytest.config._prepareconfig(new_args, self.plugins)
+        config = _pytest.config._prepareconfig(args, self.plugins)  # type: ignore[arg-type]
         # we don't know what the test will do with this half-setup config
         # object and thus we make sure it gets unconfigured properly in any
         # case (otherwise capturing could still be active, for example)
-        self._request.addfinalizer(config._ensure_unconfigure)
+        self.request.addfinalizer(config._ensure_unconfigure)
         return config
 
-    def parseconfigure(self, *args: str | os.PathLike[str]) -> Config:
+    def parseconfigure(self, *args) -> Config:
         """Return a new pytest configured Config instance.
 
-        Returns a new :py:class:`pytest.Config` instance like
-        :py:meth:`parseconfig`, but also calls the :hook:`pytest_configure`
-        hook.
+        This returns a new :py:class:`_pytest.config.Config` instance like
+        :py:meth:`parseconfig`, but also calls the pytest_configure hook.
         """
         config = self.parseconfig(*args)
         config._do_configure()
         return config
 
-    def getitem(
-        self, source: str | os.PathLike[str], funcname: str = "test_func"
-    ) -> Item:
+    def getitem(self, source, funcname: str = "test_func") -> Item:
         """Return the test item for a test function.
 
-        Writes the source to a python file and runs pytest's collection on
+        This writes the source to a python file and runs pytest's collection on
         the resulting module, returning the test item for the requested
         function name.
 
-        :param source:
-            The module source.
-        :param funcname:
-            The name of the test function for which to return a test item.
-        :returns:
-            The test item.
+        :param source: the module source
+
+        :param funcname: the name of the test function for which to return a
+            test item
+
         """
         items = self.getitems(source)
         for item in items:
             if item.name == funcname:
                 return item
-        assert 0, f"{funcname!r} item not found in module:\n{source}\nitems: {items}"
+        assert 0, "{!r} item not found in module:\n{}\nitems: {}".format(
+            funcname, source, items
+        )
 
-    def getitems(self, source: str | os.PathLike[str]) -> list[Item]:
+    def getitems(self, source) -> List[Item]:
         """Return all test items collected from the module.
 
-        Writes the source to a Python file and runs pytest's collection on
+        This writes the source to a python file and runs pytest's collection on
         the resulting module, returning all test items contained within.
+
         """
         modcol = self.getmodulecol(source)
         return self.genitems([modcol])
 
-    def getmodulecol(
-        self,
-        source: str | os.PathLike[str],
-        configargs=(),
-        *,
-        withinit: bool = False,
-    ):
+    def getmodulecol(self, source, configargs=(), withinit: bool = False):
         """Return the module collection node for ``source``.
 
-        Writes ``source`` to a file using :py:meth:`makepyfile` and then
+        This writes ``source`` to a file using :py:meth:`makepyfile` and then
         runs the pytest collection on it, returning the collection node for the
         test module.
 
-        :param source:
-            The source code of the module to collect.
+        :param source: the source code of the module to collect
 
-        :param configargs:
-            Any extra arguments to pass to :py:meth:`parseconfigure`.
+        :param configargs: any extra arguments to pass to
+            :py:meth:`parseconfigure`
 
-        :param withinit:
-            Whether to also write an ``__init__.py`` file to the same
-            directory to ensure it is a package.
+        :param withinit: whether to also write an ``__init__.py`` file to the
+            same directory to ensure it is a package
+
         """
-        if isinstance(source, os.PathLike):
-            path = self.path.joinpath(source)
+        if isinstance(source, Path):
+            path = self.tmpdir.join(str(source))
             assert not withinit, "not supported for paths"
         else:
-            kw = {self._name: str(source)}
+            kw = {self._name: Source(source).strip()}
             path = self.makepyfile(**kw)
         if withinit:
             self.makepyfile(__init__="#")
         self.config = config = self.parseconfigure(path, *configargs)
         return self.getnode(config, path)
 
-    def collect_by_name(self, modcol: Collector, name: str) -> Item | Collector | None:
+    def collect_by_name(
+        self, modcol: Module, name: str
+    ) -> Optional[Union[Item, Collector]]:
         """Return the collection node for name from the module collection.
 
-        Searches a module collection node for a collection node matching the
-        given name.
+        This will search a module collection node for a collection node
+        matching the given name.
 
-        :param modcol: A module collection node; see :py:meth:`getmodulecol`.
-        :param name: The name of the node to return.
+        :param modcol: a module collection node; see :py:meth:`getmodulecol`
+
+        :param name: the name of the node to return
         """
         if modcol not in self._mod_collections:
             self._mod_collections[modcol] = list(modcol.collect())
@@ -1363,18 +1163,19 @@ class Pytester:
 
     def popen(
         self,
-        cmdargs: Sequence[str | os.PathLike[str]],
-        stdout: int | TextIO = subprocess.PIPE,
-        stderr: int | TextIO = subprocess.PIPE,
-        stdin: NotSetType | bytes | IO[Any] | int = CLOSE_STDIN,
-        **kw,
+        cmdargs,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        stdin=CLOSE_STDIN,
+        **kw
     ):
-        """Invoke :py:class:`subprocess.Popen`.
+        """Invoke subprocess.Popen.
 
-        Calls :py:class:`subprocess.Popen` making sure the current working
-        directory is in ``PYTHONPATH``.
+        This calls subprocess.Popen making sure the current working directory
+        is in the PYTHONPATH.
 
         You probably want to use :py:meth:`run` instead.
+
         """
         env = os.environ.copy()
         env["PYTHONPATH"] = os.pathsep.join(
@@ -1382,7 +1183,7 @@ class Pytester:
         )
         kw["env"] = env
 
-        if stdin is self.CLOSE_STDIN:
+        if stdin is Testdir.CLOSE_STDIN:
             kw["stdin"] = subprocess.PIPE
         elif isinstance(stdin, bytes):
             kw["stdin"] = subprocess.PIPE
@@ -1390,7 +1191,7 @@ class Pytester:
             kw["stdin"] = stdin
 
         popen = subprocess.Popen(cmdargs, stdout=stdout, stderr=stderr, **kw)
-        if stdin is self.CLOSE_STDIN:
+        if stdin is Testdir.CLOSE_STDIN:
             assert popen.stdin is not None
             popen.stdin.close()
         elif isinstance(stdin, bytes):
@@ -1400,65 +1201,53 @@ class Pytester:
         return popen
 
     def run(
-        self,
-        *cmdargs: str | os.PathLike[str],
-        timeout: float | None = None,
-        stdin: NotSetType | bytes | IO[Any] | int = CLOSE_STDIN,
+        self, *cmdargs, timeout: Optional[float] = None, stdin=CLOSE_STDIN
     ) -> RunResult:
         """Run a command with arguments.
 
-        Run a process using :py:class:`subprocess.Popen` saving the stdout and
-        stderr. The output is decoded as UTF-8, with undecodable bytes escaped.
+        Run a process using subprocess.Popen saving the stdout and stderr.
 
-        :param cmdargs:
-            The sequence of arguments to pass to :py:class:`subprocess.Popen`,
-            with path-like objects being converted to :py:class:`str`
-            automatically.
-        :param timeout:
-            The period in seconds after which to timeout and raise
-            :py:class:`Pytester.TimeoutExpired`.
-        :param stdin:
-            Optional standard input.
+        :param args: the sequence of arguments to pass to `subprocess.Popen()`
+        :kwarg timeout: the period in seconds after which to timeout and raise
+            :py:class:`Testdir.TimeoutExpired`
+        :kwarg stdin: optional standard input.  Bytes are being send, closing
+            the pipe, otherwise it is passed through to ``popen``.
+            Defaults to ``CLOSE_STDIN``, which translates to using a pipe
+            (``subprocess.PIPE``) that gets closed.
 
-            - If it is ``CLOSE_STDIN`` (Default), then this method calls
-              :py:class:`subprocess.Popen` with ``stdin=subprocess.PIPE``, and
-              the standard input is closed immediately after the new command is
-              started.
-
-            - If it is of type :py:class:`bytes`, these bytes are sent to the
-              standard input of the command.
-
-            - Otherwise, it is passed through to :py:class:`subprocess.Popen`.
-              For further information in this case, consult the document of the
-              ``stdin`` parameter in :py:class:`subprocess.Popen`.
-        :type stdin: _pytest.compat.NotSetType | bytes | IO[Any] | int
-        :returns:
-            The result.
+        Returns a :py:class:`RunResult`.
 
         """
         __tracebackhide__ = True
 
-        cmdargs = tuple(os.fspath(arg) for arg in cmdargs)
-        p1 = self.path.joinpath("stdout")
-        p2 = self.path.joinpath("stderr")
+        cmdargs = tuple(
+            str(arg) if isinstance(arg, py.path.local) else arg for arg in cmdargs
+        )
+        p1 = self.tmpdir.join("stdout")
+        p2 = self.tmpdir.join("stderr")
         print("running:", *cmdargs)
-        print("     in:", Path.cwd())
-
-        with p1.open("w", encoding="utf8") as f1, p2.open("w", encoding="utf8") as f2:
-            instant = timing.Instant()
+        print("     in:", py.path.local())
+        f1 = open(str(p1), "w", encoding="utf8")
+        f2 = open(str(p2), "w", encoding="utf8")
+        try:
+            now = timing.time()
             popen = self.popen(
                 cmdargs,
                 stdin=stdin,
                 stdout=f1,
                 stderr=f2,
+                close_fds=(sys.platform != "win32"),
             )
-            if popen.stdin is not None:
+            if isinstance(stdin, bytes):
                 popen.stdin.close()
 
             def handle_timeout() -> None:
                 __tracebackhide__ = True
 
-                timeout_message = f"{timeout} second timeout expired running: {cmdargs}"
+                timeout_message = (
+                    "{seconds} second timeout expired running:"
+                    " {command}".format(seconds=timeout, command=cmdargs)
+                )
 
                 popen.kill()
                 popen.wait()
@@ -1471,46 +1260,48 @@ class Pytester:
                     ret = popen.wait(timeout)
                 except subprocess.TimeoutExpired:
                     handle_timeout()
-            f1.flush()
-            f2.flush()
-
-        # The command may write bytes which are not valid UTF-8. Escaping them
-        # keeps the byte values, and keeps the result printable by _dump_lines.
-        with (
-            p1.open(encoding="utf8", errors="backslashreplace") as f1,
-            p2.open(encoding="utf8", errors="backslashreplace") as f2,
-        ):
+        finally:
+            f1.close()
+            f2.close()
+        f1 = open(str(p1), encoding="utf8")
+        f2 = open(str(p2), encoding="utf8")
+        try:
             out = f1.read().splitlines()
             err = f2.read().splitlines()
-
+        finally:
+            f1.close()
+            f2.close()
         self._dump_lines(out, sys.stdout)
         self._dump_lines(err, sys.stderr)
-
-        with contextlib.suppress(ValueError):
+        try:
             ret = ExitCode(ret)
-        return RunResult(ret, out, err, instant.elapsed().seconds)
+        except ValueError:
+            pass
+        return RunResult(ret, out, err, timing.time() - now)
 
     def _dump_lines(self, lines, fp):
         try:
             for line in lines:
                 print(line, file=fp)
         except UnicodeEncodeError:
-            print(f"couldn't print to {fp} because of encoding")
+            print("couldn't print to {} because of encoding".format(fp))
 
-    def _getpytestargs(self) -> tuple[str, ...]:
+    def _getpytestargs(self) -> Tuple[str, ...]:
         return sys.executable, "-mpytest"
 
-    def runpython(self, script: os.PathLike[str]) -> RunResult:
-        """Run a python script using sys.executable as interpreter."""
+    def runpython(self, script) -> RunResult:
+        """Run a python script using sys.executable as interpreter.
+
+        Returns a :py:class:`RunResult`.
+
+        """
         return self.run(sys.executable, script)
 
-    def runpython_c(self, command: str) -> RunResult:
-        """Run ``python -c "command"``."""
+    def runpython_c(self, command):
+        """Run python -c "command", return a :py:class:`RunResult`."""
         return self.run(sys.executable, "-c", command)
 
-    def runpytest_subprocess(
-        self, *args: str | os.PathLike[str], timeout: float | None = None
-    ) -> RunResult:
+    def runpytest_subprocess(self, *args, timeout: Optional[float] = None) -> RunResult:
         """Run pytest as a subprocess with given arguments.
 
         Any plugins added to the :py:attr:`plugins` list will be added using the
@@ -1519,55 +1310,53 @@ class Pytester:
         with "runpytest-" to not conflict with the normal numbered pytest
         location for temporary files and directories.
 
-        :param args:
-            The sequence of arguments to pass to the pytest subprocess.
-        :param timeout:
-            The period in seconds after which to timeout and raise
-            :py:class:`Pytester.TimeoutExpired`.
-        :returns:
-            The result.
+        :param args: the sequence of arguments to pass to the pytest subprocess
+        :param timeout: the period in seconds after which to timeout and raise
+            :py:class:`Testdir.TimeoutExpired`
+
+        Returns a :py:class:`RunResult`.
         """
         __tracebackhide__ = True
-        p = make_numbered_dir(root=self.path, prefix="runpytest-", mode=0o700)
-        args = (f"--basetemp={p}", *args)
-        for plugin in self.plugins:
-            if not isinstance(plugin, str):
-                raise ValueError(
-                    f"Specifying plugins as objects is not supported in pytester subprocess mode; "
-                    f"specify by name instead: {plugin}"
-                )
-            args = ("-p", plugin, *args)
+        p = make_numbered_dir(root=Path(str(self.tmpdir)), prefix="runpytest-")
+        args = ("--basetemp=%s" % p,) + args
+        plugins = [x for x in self.plugins if isinstance(x, str)]
+        if plugins:
+            args = ("-p", plugins[0]) + args
         args = self._getpytestargs() + args
         return self.run(*args, timeout=timeout)
 
-    def spawn_pytest(self, string: str, expect_timeout: float = 10.0) -> pexpect.spawn:
+    def spawn_pytest(
+        self, string: str, expect_timeout: float = 10.0
+    ) -> "pexpect.spawn":
         """Run pytest using pexpect.
 
         This makes sure to use the right pytest and sets up the temporary
         directory locations.
 
         The pexpect child is returned.
+
         """
-        basetemp = self.path / "temp-pexpect"
-        basetemp.mkdir(mode=0o700)
+        basetemp = self.tmpdir.mkdir("temp-pexpect")
         invoke = " ".join(map(str, self._getpytestargs()))
-        cmd = f"{invoke} --basetemp={basetemp} {string}"
+        cmd = "{} --basetemp={} {}".format(invoke, basetemp, string)
         return self.spawn(cmd, expect_timeout=expect_timeout)
 
-    def spawn(self, cmd: str, expect_timeout: float = 10.0) -> pexpect.spawn:
+    def spawn(self, cmd: str, expect_timeout: float = 10.0) -> "pexpect.spawn":
         """Run a command using pexpect.
 
         The pexpect child is returned.
-        """
-        pexpect = importorskip("pexpect", "3.0")
-        if hasattr(sys, "pypy_version_info") and "64" in platform.machine():
-            skip("pypy-64 bit not supported")
-        if not hasattr(pexpect, "spawn"):
-            skip("pexpect.spawn not available")
-        logfile = self.path.joinpath("spawn.out").open("wb")
 
-        child = pexpect.spawn(cmd, logfile=logfile, timeout=expect_timeout)
-        self._request.addfinalizer(logfile.close)
+        """
+        pexpect = pytest.importorskip("pexpect", "3.0")
+        if hasattr(sys, "pypy_version_info") and "64" in platform.machine():
+            pytest.skip("pypy-64 bit not supported")
+        if not hasattr(pexpect, "spawn"):
+            pytest.skip("pexpect.spawn not available")
+        logfile = self.tmpdir.join("spawn.out").open("wb")
+
+        child = pexpect.spawn(cmd, logfile=logfile)
+        self.request.addfinalizer(logfile.close)
+        child.timeout = expect_timeout
         return child
 
 
@@ -1579,7 +1368,7 @@ class LineComp:
     def assert_contains_lines(self, lines2: Sequence[str]) -> None:
         """Assert that ``lines2`` are contained (linearly) in :attr:`stringio`'s value.
 
-        Lines are matched using :func:`LineMatcher.fnmatch_lines <pytest.LineMatcher.fnmatch_lines>`.
+        Lines are matched using :func:`LineMatcher.fnmatch_lines`.
         """
         __tracebackhide__ = True
         val = self.stringio.getvalue()
@@ -1599,19 +1388,11 @@ class LineMatcher:
     ``text.splitlines()``.
     """
 
-    def __init__(self, lines: list[str]) -> None:
+    def __init__(self, lines: List[str]) -> None:
         self.lines = lines
-        self._log_output: list[str] = []
+        self._log_output = []  # type: List[str]
 
-    def __str__(self) -> str:
-        """Return the entire original text.
-
-        .. versionadded:: 6.2
-            You can use :meth:`str` in older versions.
-        """
-        return "\n".join(self.lines)
-
-    def _getlines(self, lines2: str | Sequence[str] | Source) -> Sequence[str]:
+    def _getlines(self, lines2: Union[str, Sequence[str], Source]) -> Sequence[str]:
         if isinstance(lines2, str):
             lines2 = Source(lines2)
         if isinstance(lines2, Source):
@@ -1619,12 +1400,14 @@ class LineMatcher:
         return lines2
 
     def fnmatch_lines_random(self, lines2: Sequence[str]) -> None:
-        """Check lines exist in the output in any order (using :func:`python:fnmatch.fnmatch`)."""
+        """Check lines exist in the output in any order (using :func:`python:fnmatch.fnmatch`).
+        """
         __tracebackhide__ = True
         self._match_lines_random(lines2, fnmatch)
 
     def re_match_lines_random(self, lines2: Sequence[str]) -> None:
-        """Check lines exist in the output in any order (using :func:`python:re.match`)."""
+        """Check lines exist in the output in any order (using :func:`python:re.match`).
+        """
         __tracebackhide__ = True
         self._match_lines_random(lines2, lambda name, pat: bool(re.match(pat, name)))
 
@@ -1639,7 +1422,7 @@ class LineMatcher:
                     self._log("matched: ", repr(line))
                     break
             else:
-                msg = f"line {line!r} not found in output"
+                msg = "line %r not found in output" % line
                 self._log(msg)
                 self._fail(msg)
 
@@ -1651,7 +1434,7 @@ class LineMatcher:
         for i, line in enumerate(self.lines):
             if fnline == line or fnmatch(line, fnline):
                 return self.lines[i + 1 :]
-        raise ValueError(f"line {fnline!r} not found in output")
+        raise ValueError("line %r not found in output" % fnline)
 
     def _log(self, *args) -> None:
         self._log_output.append(" ".join(str(x) for x in args))
@@ -1669,8 +1452,8 @@ class LineMatcher:
         wildcards.  If they do not match a pytest.fail() is called.  The
         matches and non-matches are also shown as part of the error message.
 
-        :param lines2: String patterns to match.
-        :param consecutive: Match lines consecutively?
+        :param lines2: string patterns to match.
+        :param consecutive: match lines consecutive?
         """
         __tracebackhide__ = True
         self._match_lines(lines2, fnmatch, "fnmatch", consecutive=consecutive)
@@ -1702,27 +1485,24 @@ class LineMatcher:
         match_func: Callable[[str, str], bool],
         match_nickname: str,
         *,
-        consecutive: bool = False,
+        consecutive: bool = False
     ) -> None:
         """Underlying implementation of ``fnmatch_lines`` and ``re_match_lines``.
 
-        :param Sequence[str] lines2:
-            List of string patterns to match. The actual format depends on
-            ``match_func``.
-        :param match_func:
-            A callable ``match_func(line, pattern)`` where line is the
-            captured line from stdout/stderr and pattern is the matching
-            pattern.
-        :param str match_nickname:
-            The nickname for the match function that will be logged to stdout
-            when a match occurs.
-        :param consecutive:
-            Match lines consecutively?
+        :param list[str] lines2: list of string patterns to match. The actual
+            format depends on ``match_func``
+        :param match_func: a callable ``match_func(line, pattern)`` where line
+            is the captured line from stdout/stderr and pattern is the matching
+            pattern
+        :param str match_nickname: the nickname for the match function that
+            will be logged to stdout when a match occurs
+        :param consecutive: match lines consecutively?
         """
         if not isinstance(lines2, collections.abc.Sequence):
-            raise TypeError(f"invalid type for lines2: {type(lines2).__name__}")
+            raise TypeError("invalid type for lines2: {}".format(type(lines2).__name__))
         lines2 = self._getlines(lines2)
         lines1 = self.lines[:]
+        nextline = None
         extralines = []
         __tracebackhide__ = True
         wnick = len(match_nickname) + 1
@@ -1736,7 +1516,7 @@ class LineMatcher:
                     started = True
                     break
                 elif match_func(nextline, line):
-                    self._log(f"{match_nickname}:", repr(line))
+                    self._log("%s:" % match_nickname, repr(line))
                     self._log(
                         "{:>{width}}".format("with:", width=wnick), repr(nextline)
                     )
@@ -1744,7 +1524,7 @@ class LineMatcher:
                     break
                 else:
                     if consecutive and started:
-                        msg = f"no consecutive match: {line!r}"
+                        msg = "no consecutive match: {!r}".format(line)
                         self._log(msg)
                         self._log(
                             "{:>{width}}".format("with:", width=wnick), repr(nextline)
@@ -1758,7 +1538,7 @@ class LineMatcher:
                     self._log("{:>{width}}".format("and:", width=wnick), repr(nextline))
                 extralines.append(nextline)
             else:
-                msg = f"remains unmatched: {line!r}"
+                msg = "remains unmatched: {!r}".format(line)
                 self._log(msg)
                 self._fail(msg)
         self._log_output = []
@@ -1766,7 +1546,7 @@ class LineMatcher:
     def no_fnmatch_line(self, pat: str) -> None:
         """Ensure captured lines do not match the given pattern, using ``fnmatch.fnmatch``.
 
-        :param str pat: The pattern to match lines.
+        :param str pat: the pattern to match lines.
         """
         __tracebackhide__ = True
         self._no_match_line(pat, fnmatch, "fnmatch")
@@ -1774,7 +1554,7 @@ class LineMatcher:
     def no_re_match_line(self, pat: str) -> None:
         """Ensure captured lines do not match the given pattern, using ``re.match``.
 
-        :param str pat: The regular expression to match lines.
+        :param str pat: the regular expression to match lines.
         """
         __tracebackhide__ = True
         self._no_match_line(
@@ -1784,24 +1564,16 @@ class LineMatcher:
     def _no_match_line(
         self, pat: str, match_func: Callable[[str, str], bool], match_nickname: str
     ) -> None:
-        """Underlying implementation of ``no_fnmatch_line`` and ``no_re_match_line``.
+        """Ensure captured lines does not have a the given pattern, using ``fnmatch.fnmatch``
 
-        :param str pat:
-            The pattern to match lines.
-        :param match_func:
-            A callable ``match_func(line, pattern)`` where line is the
-            captured line from stdout/stderr and pattern is the matching
-            pattern.
-        :param match_nickname:
-            The nickname for the match function that will be logged to stdout
-            when a match occurs.
+        :param str pat: the pattern to match lines
         """
         __tracebackhide__ = True
         nomatch_printed = False
         wnick = len(match_nickname) + 1
         for line in self.lines:
             if match_func(line, pat):
-                msg = f"{match_nickname}: {pat!r}"
+                msg = "{}: {!r}".format(match_nickname, pat)
                 self._log(msg)
                 self._log("{:>{width}}".format("with:", width=wnick), repr(line))
                 self._fail(msg)
@@ -1816,8 +1588,8 @@ class LineMatcher:
         __tracebackhide__ = True
         log_text = self._log_text
         self._log_output = []
-        fail(log_text)
+        pytest.fail(log_text)
 
     def str(self) -> str:
         """Return the entire original text."""
-        return str(self)
+        return "\n".join(self.lines)

@@ -1,10 +1,8 @@
-# mypy: allow-untyped-defs
-from __future__ import annotations
-
-from unittest import IsolatedAsyncioTestCase
+from typing import List
+from unittest import IsolatedAsyncioTestCase  # type: ignore
 
 
-teardowns: list[None] = []
+teardowns = []  # type: List[None]
 
 
 class AsyncArguments(IsolatedAsyncioTestCase):

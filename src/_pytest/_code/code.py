@@ -1,39 +1,33 @@
-# mypy: allow-untyped-defs
-from __future__ import annotations
-
-import ast
-from collections.abc import Callable
-from collections.abc import Iterable
-from collections.abc import Mapping
-from collections.abc import Sequence
-import dataclasses
 import inspect
-from io import StringIO
-import os
-from pathlib import Path
 import re
 import sys
-from traceback import extract_tb
-from traceback import format_exception
+import traceback
+from inspect import CO_VARARGS
+from inspect import CO_VARKEYWORDS
+from io import StringIO
 from traceback import format_exception_only
-from traceback import FrameSummary
-from traceback import StackSummary
-from traceback import TracebackException
 from types import CodeType
 from types import FrameType
 from types import TracebackType
 from typing import Any
-from typing import ClassVar
-from typing import Final
-from typing import final
+from typing import Callable
+from typing import Dict
 from typing import Generic
-from typing import Literal
-from typing import overload
-from typing import SupportsIndex
-from typing import TypeAlias
+from typing import Iterable
+from typing import List
+from typing import Mapping
+from typing import Optional
+from typing import Pattern
+from typing import Sequence
+from typing import Set
+from typing import Tuple
 from typing import TypeVar
+from typing import Union
+from weakref import ref
 
+import attr
 import pluggy
+import py
 
 import _pytest
 from _pytest._code.source import findsource
@@ -43,31 +37,31 @@ from _pytest._code.source import Source
 from _pytest._io import TerminalWriter
 from _pytest._io.saferepr import safeformat
 from _pytest._io.saferepr import saferepr
+from _pytest.compat import ATTRS_EQ_FIELD
 from _pytest.compat import get_real_func
-from _pytest.deprecated import check_ispytest
-from _pytest.pathlib import absolutepath
-from _pytest.pathlib import bestrelpath
+from _pytest.compat import overload
+from _pytest.compat import TYPE_CHECKING
 
+if TYPE_CHECKING:
+    from typing import Type
+    from typing_extensions import Literal
+    from weakref import ReferenceType
 
-if sys.version_info < (3, 11):
-    from exceptiongroup import BaseExceptionGroup
-
-TracebackStyle = Literal["long", "short", "line", "no", "native", "value", "auto"]
-
-EXCEPTION_OR_MORE = type[BaseException] | tuple[type[BaseException], ...]
+    _TracebackStyle = Literal["long", "short", "line", "no", "native", "value", "auto"]
 
 
 class Code:
     """Wrapper around Python code objects."""
 
-    __slots__ = ("raw",)
-
-    def __init__(self, obj: CodeType) -> None:
-        self.raw = obj
-
-    @classmethod
-    def from_function(cls, obj: object) -> Code:
-        return cls(getrawcode(obj))
+    def __init__(self, rawcode) -> None:
+        if not hasattr(rawcode, "co_filename"):
+            rawcode = getrawcode(rawcode)
+        if not isinstance(rawcode, CodeType):
+            raise TypeError("not a code object: {!r}".format(rawcode))
+        self.filename = rawcode.co_filename
+        self.firstlineno = rawcode.co_firstlineno - 1
+        self.name = rawcode.co_name
+        self.raw = rawcode
 
     def __eq__(self, other):
         return self.raw == other.raw
@@ -76,88 +70,62 @@ class Code:
     __hash__ = None  # type: ignore
 
     @property
-    def firstlineno(self) -> int:
-        return self.raw.co_firstlineno - 1
-
-    @property
-    def name(self) -> str:
-        return self.raw.co_name
-
-    @property
-    def path(self) -> Path | str:
-        """Return a path object pointing to source code, or an ``str`` in
-        case of ``OSError`` / non-existing file."""
-        filename = inspect.getfile(self.raw)
-        if not filename:
+    def path(self) -> Union[py.path.local, str]:
+        """Return a path object pointing to source code (or a str in case
+        of OSError / non-existing file).
+        """
+        if not self.raw.co_filename:
             return ""
         try:
-            p = absolutepath(filename)
+            p = py.path.local(self.raw.co_filename)
             # maybe don't try this checking
-            if not p.exists():
-                raise OSError("path check failed.")
+            if not p.check():
+                raise OSError("py.path check failed.")
             return p
         except OSError:
             # XXX maybe try harder like the weird logic
             # in the standard lib [linecache.updatecache] does?
-            return filename
+            return self.raw.co_filename
 
     @property
-    def fullsource(self) -> Source | None:
+    def fullsource(self) -> Optional["Source"]:
         """Return a _pytest._code.Source object for the full source file of the code."""
         full, _ = findsource(self.raw)
         return full
 
-    def source(self) -> Source:
+    def source(self) -> "Source":
         """Return a _pytest._code.Source object for the code object's source only."""
         # return source only for that part of code
         return Source(self.raw)
 
-    def getargs(self, var: bool = False) -> tuple[str, ...]:
+    def getargs(self, var: bool = False) -> Tuple[str, ...]:
         """Return a tuple with the argument names for the code object.
 
         If 'var' is set True also return the names of the variable and
         keyword arguments when present.
         """
-        # inspect.getargs merges positional and kwonly into a single list;
-        # co_argcount is needed to exclude kwonly when var=False.
-        args, varargs, varkw = inspect.getargs(self.raw)
-        if not var:
-            return tuple(args[: self.raw.co_argcount])
-        result = list(args)
-        if varargs is not None:
-            result.append(varargs)
-        if varkw is not None:
-            result.append(varkw)
-        return tuple(result)
+        # Handy shortcut for getting args.
+        raw = self.raw
+        argcount = raw.co_argcount
+        if var:
+            argcount += raw.co_flags & CO_VARARGS
+            argcount += raw.co_flags & CO_VARKEYWORDS
+        return raw.co_varnames[:argcount]
 
 
 class Frame:
     """Wrapper around a Python frame holding f_locals and f_globals
     in which expressions can be evaluated."""
 
-    __slots__ = ("raw",)
-
     def __init__(self, frame: FrameType) -> None:
+        self.lineno = frame.f_lineno - 1
+        self.f_globals = frame.f_globals
+        self.f_locals = frame.f_locals
         self.raw = frame
+        self.code = Code(frame.f_code)
 
     @property
-    def lineno(self) -> int:
-        return self.raw.f_lineno - 1
-
-    @property
-    def f_globals(self) -> dict[str, Any]:
-        return self.raw.f_globals
-
-    @property
-    def f_locals(self) -> dict[str, Any]:
-        return self.raw.f_locals
-
-    @property
-    def code(self) -> Code:
-        return Code(self.raw.f_code)
-
-    @property
-    def statement(self) -> Source:
+    def statement(self) -> "Source":
         """Statement this frame is at."""
         if self.code.fullsource is None:
             return Source("")
@@ -196,63 +164,21 @@ class Frame:
 class TracebackEntry:
     """A single entry in a Traceback."""
 
-    __slots__ = ("_rawentry", "_repr_style")
+    _repr_style = None  # type: Optional[Literal["short", "long"]]
+    exprinfo = None
 
     def __init__(
         self,
         rawentry: TracebackType,
-        repr_style: Literal["short", "long"] | None = None,
+        excinfo: Optional["ReferenceType[ExceptionInfo[BaseException]]"] = None,
     ) -> None:
-        self._rawentry: Final = rawentry
-        self._repr_style: Final = repr_style
+        self._excinfo = excinfo
+        self._rawentry = rawentry
+        self.lineno = rawentry.tb_lineno - 1
 
-    def with_repr_style(
-        self, repr_style: Literal["short", "long"] | None
-    ) -> TracebackEntry:
-        return TracebackEntry(self._rawentry, repr_style)
-
-    @property
-    def lineno(self) -> int:
-        return self._rawentry.tb_lineno - 1
-
-    def get_python_framesummary(self) -> FrameSummary:
-        # Python's built-in traceback module implements all the nitty gritty
-        # details to get column numbers of out frames.
-        stack_summary = extract_tb(self._rawentry, limit=1)
-        return stack_summary[0]
-
-    # Column and end line numbers introduced in python 3.11
-    if sys.version_info < (3, 11):
-
-        @property
-        def end_lineno_relative(self) -> int | None:
-            return None
-
-        @property
-        def colno(self) -> int | None:
-            return None
-
-        @property
-        def end_colno(self) -> int | None:
-            return None
-    else:
-
-        @property
-        def end_lineno_relative(self) -> int | None:
-            frame_summary = self.get_python_framesummary()
-            if frame_summary.end_lineno is None:  # pragma: no cover
-                return None
-            return frame_summary.end_lineno - 1 - self.frame.code.firstlineno
-
-        @property
-        def colno(self) -> int | None:
-            """Starting byte offset of the expression in the traceback entry."""
-            return self.get_python_framesummary().colno
-
-        @property
-        def end_colno(self) -> int | None:
-            """Ending byte offset of the expression in the traceback entry."""
-            return self.get_python_framesummary().end_colno
+    def set_repr_style(self, mode: "Literal['short', 'long']") -> None:
+        assert mode in ("short", "long")
+        self._repr_style = mode
 
     @property
     def frame(self) -> Frame:
@@ -263,31 +189,29 @@ class TracebackEntry:
         return self.lineno - self.frame.code.firstlineno
 
     def __repr__(self) -> str:
-        return f"<TracebackEntry {self.frame.code.path}:{self.lineno + 1}>"
+        return "<TracebackEntry %s:%d>" % (self.frame.code.path, self.lineno + 1)
 
     @property
-    def statement(self) -> Source:
+    def statement(self) -> "Source":
         """_pytest._code.Source object for the current statement."""
         source = self.frame.code.fullsource
         assert source is not None
         return source.getstatement(self.lineno)
 
     @property
-    def path(self) -> Path | str:
+    def path(self) -> Union[py.path.local, str]:
         """Path to the source code."""
         return self.frame.code.path
 
     @property
-    def locals(self) -> dict[str, Any]:
+    def locals(self) -> Dict[str, Any]:
         """Locals of underlying frame."""
         return self.frame.f_locals
 
     def getfirstlinesource(self) -> int:
         return self.frame.code.firstlineno
 
-    def getsource(
-        self, astcache: dict[str | Path, ast.AST] | None = None
-    ) -> Source | None:
+    def getsource(self, astcache=None) -> Optional["Source"]:
         """Return failing source code."""
         # we use the passed in astcache to not reparse asttrees
         # within exception info printing
@@ -307,13 +231,13 @@ class TracebackEntry:
         except SyntaxError:
             end = self.lineno + 1
         else:
-            if key is not None and astcache is not None:
+            if key is not None:
                 astcache[key] = astnode
         return source[start:end]
 
     source = property(getsource)
 
-    def ishidden(self, excinfo: ExceptionInfo[BaseException] | None) -> bool:
+    def ishidden(self) -> bool:
         """Return True if the current frame has a var __tracebackhide__
         resolving to True.
 
@@ -322,20 +246,12 @@ class TracebackEntry:
 
         Mostly for internal use.
         """
-        tbh: bool | Callable[[ExceptionInfo[BaseException] | None], bool] = False
-        for maybe_ns_dct in (self.frame.f_locals, self.frame.f_globals):
-            # in normal cases, f_locals and f_globals are dictionaries
-            # however via `exec(...)` / `eval(...)` they can be other types
-            # (even incorrect types!).
-            # as such, we suppress all exceptions while accessing __tracebackhide__
-            try:
-                tbh = maybe_ns_dct["__tracebackhide__"]
-            except Exception:
-                pass
-            else:
-                break
+        f = self.frame
+        tbh = f.f_locals.get(
+            "__tracebackhide__", f.f_globals.get("__tracebackhide__", False)
+        )  # type: Union[bool, Callable[[Optional[ExceptionInfo[BaseException]]], bool]]
         if tbh and callable(tbh):
-            return tbh(excinfo)
+            return tbh(None if self._excinfo is None else self._excinfo())
         return tbh
 
     def __str__(self) -> str:
@@ -349,7 +265,12 @@ class TracebackEntry:
         # This output does not quite match Python's repr for traceback entries,
         # but changing it to do so would break certain plugins.  See
         # https://github.com/pytest-dev/pytest/pull/7535/ for details.
-        return f"  File '{self.path}':{self.lineno + 1} in {name}\n  {line}\n"
+        return "  File %r:%d in %s\n  %s\n" % (
+            str(self.path),
+            self.lineno + 1,
+            name,
+            line,
+        )
 
     @property
     def name(self) -> str:
@@ -357,20 +278,22 @@ class TracebackEntry:
         return self.frame.code.raw.co_name
 
 
-class Traceback(list[TracebackEntry]):
+class Traceback(List[TracebackEntry]):
     """Traceback objects encapsulate and offer higher level access to Traceback entries."""
 
     def __init__(
         self,
-        tb: TracebackType | Iterable[TracebackEntry],
+        tb: Union[TracebackType, Iterable[TracebackEntry]],
+        excinfo: Optional["ReferenceType[ExceptionInfo[BaseException]]"] = None,
     ) -> None:
         """Initialize from given python traceback object and ExceptionInfo."""
+        self._excinfo = excinfo
         if isinstance(tb, TracebackType):
 
             def f(cur: TracebackType) -> Iterable[TracebackEntry]:
-                cur_: TracebackType | None = cur
+                cur_ = cur  # type: Optional[TracebackType]
                 while cur_ is not None:
-                    yield TracebackEntry(cur_)
+                    yield TracebackEntry(cur_, excinfo=excinfo)
                     cur_ = cur_.tb_next
 
             super().__init__(f(tb))
@@ -379,11 +302,11 @@ class Traceback(list[TracebackEntry]):
 
     def cut(
         self,
-        path: os.PathLike[str] | str | None = None,
-        lineno: int | None = None,
-        firstlineno: int | None = None,
-        excludepath: os.PathLike[str] | None = None,
-    ) -> Traceback:
+        path=None,
+        lineno: Optional[int] = None,
+        firstlineno: Optional[int] = None,
+        excludepath: Optional[py.path.local] = None,
+    ) -> "Traceback":
         """Return a Traceback instance wrapping part of this Traceback.
 
         By providing any combination of path, lineno and firstlineno, the
@@ -393,187 +316,143 @@ class Traceback(list[TracebackEntry]):
         for formatting reasons (removing some uninteresting bits that deal
         with handling of the exception/traceback).
         """
-        path_ = None if path is None else os.fspath(path)
-        excludepath_ = None if excludepath is None else os.fspath(excludepath)
         for x in self:
             code = x.frame.code
             codepath = code.path
-            if path is not None and str(codepath) != path_:
-                continue
             if (
-                excludepath is not None
-                and isinstance(codepath, Path)
-                and excludepath_ in (str(p) for p in codepath.parents)  # type: ignore[operator]
+                (path is None or codepath == path)
+                and (
+                    excludepath is None
+                    or not isinstance(codepath, py.path.local)
+                    or not codepath.relto(excludepath)
+                )
+                and (lineno is None or x.lineno == lineno)
+                and (firstlineno is None or x.frame.code.firstlineno == firstlineno)
             ):
-                continue
-            if lineno is not None and x.lineno != lineno:
-                continue
-            if firstlineno is not None and x.frame.code.firstlineno != firstlineno:
-                continue
-            return Traceback(x._rawentry)
+                return Traceback(x._rawentry, self._excinfo)
         return self
 
     @overload
-    def __getitem__(self, key: SupportsIndex) -> TracebackEntry: ...
+    def __getitem__(self, key: int) -> TracebackEntry:
+        raise NotImplementedError()
 
-    @overload
-    def __getitem__(self, key: slice) -> Traceback: ...
+    @overload  # noqa: F811
+    def __getitem__(self, key: slice) -> "Traceback":  # noqa: F811
+        raise NotImplementedError()
 
-    def __getitem__(self, key: SupportsIndex | slice) -> TracebackEntry | Traceback:
+    def __getitem__(  # noqa: F811
+        self, key: Union[int, slice]
+    ) -> Union[TracebackEntry, "Traceback"]:
         if isinstance(key, slice):
             return self.__class__(super().__getitem__(key))
         else:
             return super().__getitem__(key)
 
     def filter(
-        self,
-        excinfo_or_fn: ExceptionInfo[BaseException] | Callable[[TracebackEntry], bool],
-        /,
-    ) -> Traceback:
-        """Return a Traceback instance with certain items removed.
+        self, fn: Callable[[TracebackEntry], bool] = lambda x: not x.ishidden()
+    ) -> "Traceback":
+        """Return a Traceback instance with certain items removed
 
-        If the filter is an `ExceptionInfo`, removes all the ``TracebackEntry``s
-        which are hidden (see ishidden() above).
+        fn is a function that gets a single argument, a TracebackEntry
+        instance, and should return True when the item should be added
+        to the Traceback, False when not.
 
-        Otherwise, the filter is a function that gets a single argument, a
-        ``TracebackEntry`` instance, and should return True when the item should
-        be added to the ``Traceback``, False when not.
+        By default this removes all the TracebackEntries which are hidden
+        (see ishidden() above).
         """
-        if isinstance(excinfo_or_fn, ExceptionInfo):
-            fn = lambda x: not x.ishidden(excinfo_or_fn)  # noqa: E731
-        else:
-            fn = excinfo_or_fn
-        return Traceback(filter(fn, self))
+        return Traceback(filter(fn, self), self._excinfo)
 
-    def recursionindex(self) -> int | None:
+    def getcrashentry(self) -> TracebackEntry:
+        """Return last non-hidden traceback entry that lead to the exception of a traceback."""
+        for i in range(-1, -len(self) - 1, -1):
+            entry = self[i]
+            if not entry.ishidden():
+                return entry
+        return self[-1]
+
+    def recursionindex(self) -> Optional[int]:
         """Return the index of the frame/TracebackEntry where recursion originates if
         appropriate, None if no recursion occurred."""
-        cache: dict[tuple[Any, int, int], list[dict[str, Any]]] = {}
+        cache = {}  # type: Dict[Tuple[Any, int, int], List[Dict[str, Any]]]
         for i, entry in enumerate(self):
             # id for the code.raw is needed to work around
             # the strange metaprogramming in the decorator lib from pypi
             # which generates code objects that have hash/value equality
             # XXX needs a test
             key = entry.frame.code.path, id(entry.frame.code.raw), entry.lineno
+            # print "checking for recursion at", key
             values = cache.setdefault(key, [])
-            # Since Python 3.13 f_locals is a proxy, freeze it.
-            loc = dict(entry.frame.f_locals)
             if values:
+                f = entry.frame
+                loc = f.f_locals
                 for otherloc in values:
-                    if otherloc == loc:
+                    if f.eval(
+                        co_equal,
+                        __recursioncache_locals_1=loc,
+                        __recursioncache_locals_2=otherloc,
+                    ):
                         return i
-            values.append(loc)
+            values.append(entry.frame.f_locals)
         return None
 
 
-def stringify_exception(
-    exc: BaseException, include_subexception_msg: bool = True
-) -> str:
-    try:
-        notes = getattr(exc, "__notes__", [])
-    except KeyError:
-        # Workaround for https://github.com/python/cpython/issues/98778 on
-        # some 3.10 and 3.11 patch versions.
-        HTTPError = getattr(sys.modules.get("urllib.error", None), "HTTPError", ())
-        if sys.version_info < (3, 12) and isinstance(exc, HTTPError):
-            notes = []
-        else:  # pragma: no cover
-            # exception not related to above bug, reraise
-            raise
-    if not include_subexception_msg and isinstance(exc, BaseExceptionGroup):
-        message = exc.message
-    else:
-        message = str(exc)
-
-    return "\n".join(
-        [
-            message,
-            *notes,
-        ]
-    )
+co_equal = compile(
+    "__recursioncache_locals_1 == __recursioncache_locals_2", "?", "eval"
+)
 
 
-E = TypeVar("E", bound=BaseException, covariant=True)
+_E = TypeVar("_E", bound=BaseException, covariant=True)
 
 
-@final
-@dataclasses.dataclass
-class ExceptionInfo(Generic[E]):
+@attr.s(repr=False)
+class ExceptionInfo(Generic[_E]):
     """Wraps sys.exc_info() objects and offers help for navigating the traceback."""
 
-    _assert_start_repr: ClassVar = "AssertionError('assert "
+    _assert_start_repr = "AssertionError('assert "
 
-    _excinfo: tuple[type[E], E, TracebackType] | None
-    # None means "derive from the exception when needed", see _get_striptext().
-    _striptext: str | None
-    _traceback: Traceback | None
-
-    def __init__(
-        self,
-        excinfo: tuple[type[E], E, TracebackType] | None,
-        striptext: str | None = None,
-        traceback: Traceback | None = None,
-        *,
-        _ispytest: bool = False,
-    ) -> None:
-        check_ispytest(_ispytest)
-        self._excinfo = excinfo
-        self._striptext = striptext
-        self._traceback = traceback
-
-    @classmethod
-    def from_exception(
-        cls,
-        # Ignoring error: "Cannot use a covariant type variable as a parameter".
-        # This is OK to ignore because this class is (conceptually) readonly.
-        # See https://github.com/python/mypy/issues/7049.
-        exception: E,  # type: ignore[misc]
-        exprinfo: str | None = None,
-    ) -> ExceptionInfo[E]:
-        """Return an ExceptionInfo for an existing exception.
-
-        The exception must have a non-``None`` ``__traceback__`` attribute,
-        otherwise this function fails with an assertion error. This means that
-        the exception must have been raised, or added a traceback with the
-        :py:meth:`~BaseException.with_traceback()` method.
-
-        :param exprinfo:
-            A text string helping to determine if we should strip
-            ``AssertionError`` from the output. Defaults to the exception
-            message/``__str__()``.
-
-        .. versionadded:: 7.4
-        """
-        assert exception.__traceback__, (
-            "Exceptions passed to ExcInfo.from_exception(...)"
-            " must have a non-None __traceback__."
-        )
-        exc_info = (type(exception), exception, exception.__traceback__)
-        return cls.from_exc_info(exc_info, exprinfo)
+    _excinfo = attr.ib(type=Optional[Tuple["Type[_E]", "_E", TracebackType]])
+    _striptext = attr.ib(type=str, default="")
+    _traceback = attr.ib(type=Optional[Traceback], default=None)
 
     @classmethod
     def from_exc_info(
         cls,
-        exc_info: tuple[type[E], E, TracebackType],
-        exprinfo: str | None = None,
-    ) -> ExceptionInfo[E]:
-        """Like :func:`from_exception`, but using old-style exc_info tuple."""
-        # An explicit exprinfo has always disabled stripping.
-        striptext = None if exprinfo is None else ""
-        return cls(exc_info, striptext, _ispytest=True)
-
-    @classmethod
-    def from_current(cls, exprinfo: str | None = None) -> ExceptionInfo[BaseException]:
-        """Return an ExceptionInfo matching the current traceback.
+        exc_info: Tuple["Type[_E]", "_E", TracebackType],
+        exprinfo: Optional[str] = None,
+    ) -> "ExceptionInfo[_E]":
+        """Returns an ExceptionInfo for an existing exc_info tuple.
 
         .. warning::
 
             Experimental API
 
-        :param exprinfo:
-            A text string helping to determine if we should strip
-            ``AssertionError`` from the output. Defaults to the exception
-            message/``__str__()``.
+        :param exprinfo: a text string helping to determine if we should
+                         strip ``AssertionError`` from the output, defaults
+                         to the exception message/``__str__()``
+        """
+        _striptext = ""
+        if exprinfo is None and isinstance(exc_info[1], AssertionError):
+            exprinfo = getattr(exc_info[1], "msg", None)
+            if exprinfo is None:
+                exprinfo = saferepr(exc_info[1])
+            if exprinfo and exprinfo.startswith(cls._assert_start_repr):
+                _striptext = "AssertionError: "
+
+        return cls(exc_info, _striptext)
+
+    @classmethod
+    def from_current(
+        cls, exprinfo: Optional[str] = None
+    ) -> "ExceptionInfo[BaseException]":
+        """Returns an ExceptionInfo matching the current traceback.
+
+        .. warning::
+
+            Experimental API
+
+        :param exprinfo: a text string helping to determine if we should
+                         strip ``AssertionError`` from the output, defaults
+                         to the exception message/``__str__()``
         """
         tup = sys.exc_info()
         assert tup[0] is not None, "no current exception"
@@ -583,64 +462,52 @@ class ExceptionInfo(Generic[E]):
         return ExceptionInfo.from_exc_info(exc_info, exprinfo)
 
     @classmethod
-    def for_later(cls) -> ExceptionInfo[E]:
+    def for_later(cls) -> "ExceptionInfo[_E]":
         """Return an unfilled ExceptionInfo."""
-        return cls(None, _ispytest=True)
+        return cls(None)
 
-    def fill_unfilled(self, exc_info: tuple[type[E], E, TracebackType]) -> None:
-        """Fill an unfilled ExceptionInfo created with ``for_later()``."""
+    def fill_unfilled(self, exc_info: Tuple["Type[_E]", _E, TracebackType]) -> None:
+        """fill an unfilled ExceptionInfo created with for_later()"""
         assert self._excinfo is None, "ExceptionInfo was already filled"
         self._excinfo = exc_info
 
     @property
-    def type(self) -> type[E]:
+    def type(self) -> "Type[_E]":
         """The exception class."""
-        assert self._excinfo is not None, (
-            ".type can only be used after the context manager exits"
-        )
+        assert (
+            self._excinfo is not None
+        ), ".type can only be used after the context manager exits"
         return self._excinfo[0]
 
     @property
-    def value(self) -> E:
+    def value(self) -> _E:
         """The exception value."""
-        assert self._excinfo is not None, (
-            ".value can only be used after the context manager exits"
-        )
+        assert (
+            self._excinfo is not None
+        ), ".value can only be used after the context manager exits"
         return self._excinfo[1]
 
     @property
     def tb(self) -> TracebackType:
         """The exception raw traceback."""
-        assert self._excinfo is not None, (
-            ".tb can only be used after the context manager exits"
-        )
+        assert (
+            self._excinfo is not None
+        ), ".tb can only be used after the context manager exits"
         return self._excinfo[2]
-
-    def _get_striptext(self) -> str:
-        if self._striptext is None:
-            self._striptext = ""
-            exc = self.value
-            if isinstance(exc, AssertionError):
-                exprinfo = getattr(exc, "msg", None)
-                if exprinfo is None:
-                    exprinfo = saferepr(exc)
-                if exprinfo and exprinfo.startswith(self._assert_start_repr):
-                    self._striptext = "AssertionError: "
-        return self._striptext
 
     @property
     def typename(self) -> str:
         """The type name of the exception."""
-        assert self._excinfo is not None, (
-            ".typename can only be used after the context manager exits"
-        )
+        assert (
+            self._excinfo is not None
+        ), ".typename can only be used after the context manager exits"
         return self.type.__name__
 
     @property
     def traceback(self) -> Traceback:
         """The traceback."""
         if self._traceback is None:
-            self._traceback = Traceback(self.tb)
+            self._traceback = Traceback(self.tb, excinfo=ref(self))
         return self._traceback
 
     @traceback.setter
@@ -650,110 +517,73 @@ class ExceptionInfo(Generic[E]):
     def __repr__(self) -> str:
         if self._excinfo is None:
             return "<ExceptionInfo for raises contextmanager>"
-        return f"<{self.__class__.__name__} {saferepr(self._excinfo[1])} tblen={len(self.traceback)}>"
+        return "<{} {} tblen={}>".format(
+            self.__class__.__name__, saferepr(self._excinfo[1]), len(self.traceback)
+        )
 
     def exconly(self, tryshort: bool = False) -> str:
         """Return the exception as a string.
 
-        This is usually a single line "<exception type>: <exception str>", but
-        may also include additional lines for the exception notes, and detailed
-        information for SyntaxError's.
-
-        :param tryshort:
-            If true, and the exception is an AssertionError raised by a
-            failing ``assert`` statement (with assertion rewriting active),
-            strip 'AssertionError: ' from the beginning, leaving just the
-            ``assert ...`` explanation.
+        When 'tryshort' resolves to True, and the exception is a
+        _pytest._code._AssertionError, only the actual exception part of
+        the exception representation is returned (so 'AssertionError: ' is
+        removed from the beginning).
         """
-
-        def _get_single_subexc(
-            eg: BaseExceptionGroup[BaseException],
-        ) -> BaseException | None:
-            if len(eg.exceptions) != 1:
-                return None
-            if isinstance(e := eg.exceptions[0], BaseExceptionGroup):
-                return _get_single_subexc(e)
-            return e
-
-        if (
-            tryshort
-            and isinstance(self.value, BaseExceptionGroup)
-            and (subexc := _get_single_subexc(self.value)) is not None
-        ):
-            return f"{subexc!r} [single exception in {type(self.value).__name__}]"
-
-        lines = format_exception_only(self.value)
-        # The lines already include line separators.
+        lines = format_exception_only(self.type, self.value)
         text = "".join(lines)
         text = text.rstrip()
         if tryshort:
-            text = text.removeprefix(self._get_striptext())
+            if text.startswith(self._striptext):
+                text = text[len(self._striptext) :]
         return text
 
-    def errisinstance(self, exc: EXCEPTION_OR_MORE) -> bool:
+    def errisinstance(
+        self, exc: Union["Type[BaseException]", Tuple["Type[BaseException]", ...]]
+    ) -> bool:
         """Return True if the exception is an instance of exc.
 
         Consider using ``isinstance(excinfo.value, exc)`` instead.
         """
         return isinstance(self.value, exc)
 
-    def _getreprcrash(self) -> ReprFileLocation | None:
-        # Find last non-hidden traceback entry that led to the exception of the
-        # traceback, or None if all hidden.
-        for i in range(-1, -len(self.traceback) - 1, -1):
-            entry = self.traceback[i]
-            if not entry.ishidden(self):
-                path, lineno = entry.frame.code.raw.co_filename, entry.lineno
-                exconly = self.exconly(tryshort=True)
-                return ReprFileLocation(path, lineno + 1, exconly)
-        return None
+    def _getreprcrash(self) -> "ReprFileLocation":
+        exconly = self.exconly(tryshort=True)
+        entry = self.traceback.getcrashentry()
+        path, lineno = entry.frame.code.raw.co_filename, entry.lineno
+        return ReprFileLocation(path, lineno + 1, exconly)
 
     def getrepr(
         self,
         showlocals: bool = False,
-        style: TracebackStyle = "long",
+        style: "_TracebackStyle" = "long",
         abspath: bool = False,
-        tbfilter: bool | Callable[[ExceptionInfo[BaseException]], Traceback] = True,
+        tbfilter: bool = True,
         funcargs: bool = False,
         truncate_locals: bool = True,
-        truncate_args: bool = True,
         chain: bool = True,
-    ) -> ReprExceptionInfo | ExceptionChainRepr:
+    ) -> Union["ReprExceptionInfo", "ExceptionChainRepr"]:
         """Return str()able representation of this exception info.
-
-        The formatting parameters are ineffective if ``style="native"``,
-        since in this case the native formatting is used.
 
         :param bool showlocals:
             Show locals per traceback entry.
+            Ignored if ``style=="native"``.
 
-        :param str style:
-            long|short|line|no|native|value traceback style.
+        :param str style: long|short|no|native|value traceback style
 
         :param bool abspath:
             If paths should be changed to absolute or left unchanged.
 
-        :param tbfilter:
-            A filter for traceback entries.
-
-            * If false, don't hide any entries.
-            * If true, hide internal entries and entries that contain a local
-              variable ``__tracebackhide__ = True``.
-            * If a callable, delegates the filtering to the callable.
+        :param bool tbfilter:
+            Hide entries that contain a local variable ``__tracebackhide__==True``.
+            Ignored if ``style=="native"``.
 
         :param bool funcargs:
-            Show function arguments per traceback entry.
+            Show fixtures ("funcargs" for legacy purposes) per traceback entry.
 
         :param bool truncate_locals:
-            Whether to show a size-limited `repr()` of locals, or a full
-            pretty-printing.
+            With ``showlocals==True``, make sure locals can be safely represented as strings.
 
-        :param bool truncate_args:
-            Whether to show a size-limited truncated `repr()` of function
-            arguments, or a full pretty-printing.
-
-        :param bool chain:
-            If chained exceptions should be shown.
+        :param bool chain: if chained exceptions in Python 3 should be shown.
 
         .. versionchanged:: 3.9
 
@@ -761,154 +591,59 @@ class ExceptionInfo(Generic[E]):
         """
         if style == "native":
             return ReprExceptionInfo(
-                reprtraceback=ReprTracebackNative(
-                    format_exception(
-                        self.type,
-                        self.value,
-                        self.traceback[0]._rawentry if self.traceback else None,
+                ReprTracebackNative(
+                    traceback.format_exception(
+                        self.type, self.value, self.traceback[0]._rawentry
                     )
                 ),
-                reprcrash=self._getreprcrash(),
+                self._getreprcrash(),
             )
 
-        fmt = ExceptionInfoFormatter(
+        fmt = FormattedExcinfo(
             showlocals=showlocals,
             style=style,
             abspath=abspath,
             tbfilter=tbfilter,
             funcargs=funcargs,
             truncate_locals=truncate_locals,
-            truncate_args=truncate_args,
             chain=chain,
         )
         return fmt.repr_excinfo(self)
 
-    def match(self, regexp: str | re.Pattern[str]) -> Literal[True]:
+    def match(self, regexp: "Union[str, Pattern]") -> "Literal[True]":
         """Check whether the regular expression `regexp` matches the string
         representation of the exception using :func:`python:re.search`.
 
         If it matches `True` is returned, otherwise an `AssertionError` is raised.
         """
         __tracebackhide__ = True
-        value = stringify_exception(self.value)
-        msg = (
-            f"Regex pattern did not match.\n"
-            f"  Expected regex: {regexp!r}\n"
-            f"  Actual message: {value!r}"
-        )
-        if regexp == value:
-            msg += "\n Did you mean to `re.escape()` the regex?"
-        assert re.search(regexp, value), msg
+        msg = "Regex pattern {!r} does not match {!r}."
+        if regexp == str(self.value):
+            msg += " Did you mean to `re.escape()` the regex?"
+        assert re.search(regexp, str(self.value)), msg.format(regexp, str(self.value))
         # Return True to allow for "assert excinfo.match()".
         return True
 
-    def _group_contains(
-        self,
-        exc_group: BaseExceptionGroup[BaseException],
-        expected_exception: EXCEPTION_OR_MORE,
-        match: str | re.Pattern[str] | None,
-        target_depth: int | None = None,
-        current_depth: int = 1,
-    ) -> bool:
-        """Return `True` if a `BaseExceptionGroup` contains a matching exception."""
-        if (target_depth is not None) and (current_depth > target_depth):
-            # already descended past the target depth
-            return False
-        for exc in exc_group.exceptions:
-            if isinstance(exc, BaseExceptionGroup):
-                if self._group_contains(
-                    exc, expected_exception, match, target_depth, current_depth + 1
-                ):
-                    return True
-            if (target_depth is not None) and (current_depth != target_depth):
-                # not at the target depth, no match
-                continue
-            if not isinstance(exc, expected_exception):
-                continue
-            if match is not None:
-                value = stringify_exception(exc)
-                if not re.search(match, value):
-                    continue
-            return True
-        return False
 
-    def group_contains(
-        self,
-        expected_exception: EXCEPTION_OR_MORE,
-        *,
-        match: str | re.Pattern[str] | None = None,
-        depth: int | None = None,
-    ) -> bool:
-        """Check whether a captured exception group contains a matching exception.
-
-        :param Type[BaseException] | Tuple[Type[BaseException]] expected_exception:
-            The expected exception type, or a tuple if one of multiple possible
-            exception types are expected.
-
-        :param str | re.Pattern[str] | None match:
-            If specified, a string containing a regular expression,
-            or a regular expression object, that is tested against the string
-            representation of the exception and its `PEP-678 <https://peps.python.org/pep-0678/>` `__notes__`
-            using :func:`re.search`.
-
-            To match a literal string that may contain :ref:`special characters
-            <re-syntax>`, the pattern can first be escaped with :func:`re.escape`.
-
-        :param Optional[int] depth:
-            If `None`, will search for a matching exception at any nesting depth.
-            If >= 1, will only match an exception if it's at the specified depth (depth = 1 being
-            the exceptions contained within the topmost exception group).
-
-        .. versionadded:: 8.0
-
-        .. warning::
-           This helper makes it easy to check for the presence of specific exceptions,
-           but it is very bad for checking that the group does *not* contain
-           *any other exceptions*.
-           You should instead consider using :class:`pytest.RaisesGroup`
-
-        """
-        msg = "Captured exception is not an instance of `BaseExceptionGroup`"
-        assert isinstance(self.value, BaseExceptionGroup), msg
-        msg = "`depth` must be >= 1 if specified"
-        assert (depth is None) or (depth >= 1), msg
-        return self._group_contains(self.value, expected_exception, match, depth)
-
-
-# Type alias for the `tbfilter` setting:
-# bool: If True, it should be filtered using Traceback.filter()
-# callable: A callable that takes an ExceptionInfo and returns the filtered traceback.
-TracebackFilter: TypeAlias = bool | Callable[[ExceptionInfo[BaseException]], Traceback]
-
-
-@dataclasses.dataclass
-class ExceptionInfoFormatter:
-    """Helper object to format ExceptionInfo's and individual exception parts
-    into TerminalRepr's.
-
-    See :func:`ExceptionInfo.getrepr` for parameters.
-    """
+@attr.s
+class FormattedExcinfo:
+    """Presenting information about failing Functions and Generators."""
 
     # for traceback entries
-    flow_marker: ClassVar = ">"
-    fail_marker: ClassVar = "E"
+    flow_marker = ">"
+    fail_marker = "E"
 
-    showlocals: bool = False
-    # Note: "native" is handled outside of ExceptionInfoFormatter.
-    style: TracebackStyle = "long"
-    abspath: bool = True
-    tbfilter: TracebackFilter = True
-    funcargs: bool = False
-    truncate_locals: bool = True
-    truncate_args: bool = True
-    chain: bool = True
+    showlocals = attr.ib(type=bool, default=False)
+    style = attr.ib(type="_TracebackStyle", default="long")
+    abspath = attr.ib(type=bool, default=True)
+    tbfilter = attr.ib(type=bool, default=True)
+    funcargs = attr.ib(type=bool, default=False)
+    truncate_locals = attr.ib(type=bool, default=True)
+    chain = attr.ib(type=bool, default=True)
+    astcache = attr.ib(default=attr.Factory(dict), init=False, repr=False)
 
-    astcache: dict[str | Path, ast.AST] = dataclasses.field(
-        default_factory=dict, init=False, repr=False
-    )
-
-    def _getindent(self, source: Source) -> int:
-        # Figure out indent for the given source.
+    def _getindent(self, source: "Source") -> int:
+        # figure out indent for given source
         try:
             s = str(source.getstatement(len(source) - 1))
         except KeyboardInterrupt:
@@ -922,70 +657,41 @@ class ExceptionInfoFormatter:
                 return 0
         return 4 + (len(s) - len(s.lstrip()))
 
-    def _getentrysource(self, entry: TracebackEntry) -> Source | None:
+    def _getentrysource(self, entry: TracebackEntry) -> Optional["Source"]:
         source = entry.getsource(self.astcache)
         if source is not None:
             source = source.deindent()
         return source
 
-    def repr_args(self, entry: TracebackEntry) -> ReprFuncArgs | None:
+    def repr_args(self, entry: TracebackEntry) -> Optional["ReprFuncArgs"]:
         if self.funcargs:
             args = []
             for argname, argvalue in entry.frame.getargs(var=True):
-                if self.truncate_args:
-                    str_repr = saferepr(argvalue)
-                else:
-                    str_repr = saferepr(argvalue, maxsize=None)
-                args.append((argname, str_repr))
+                args.append((argname, saferepr(argvalue)))
             return ReprFuncArgs(args)
         return None
 
     def get_source(
         self,
-        source: Source | None,
+        source: "Source",
         line_index: int = -1,
-        excinfo: ExceptionInfo[BaseException] | None = None,
+        excinfo: Optional[ExceptionInfo] = None,
         short: bool = False,
-        end_line_index: int | None = None,
-        colno: int | None = None,
-        end_colno: int | None = None,
-    ) -> list[str]:
+    ) -> List[str]:
         """Return formatted and marked up source lines."""
         lines = []
-        if source is not None and line_index < 0:
-            line_index += len(source)
-        if source is None or line_index >= len(source.lines) or line_index < 0:
-            # `line_index` could still be outside `range(len(source.lines))` if
-            # we're processing AST with pathological position attributes.
+        if source is None or line_index >= len(source.lines):
             source = Source("???")
             line_index = 0
+        if line_index < 0:
+            line_index += len(source)
         space_prefix = "    "
         if short:
             lines.append(space_prefix + source.lines[line_index].strip())
-            lines.extend(
-                self.get_highlight_arrows_for_line(
-                    raw_line=source.raw_lines[line_index],
-                    line=source.lines[line_index].strip(),
-                    lineno=line_index,
-                    end_lineno=end_line_index,
-                    colno=colno,
-                    end_colno=end_colno,
-                )
-            )
         else:
             for line in source.lines[:line_index]:
                 lines.append(space_prefix + line)
             lines.append(self.flow_marker + "   " + source.lines[line_index])
-            lines.extend(
-                self.get_highlight_arrows_for_line(
-                    raw_line=source.raw_lines[line_index],
-                    line=source.lines[line_index],
-                    lineno=line_index,
-                    end_lineno=end_line_index,
-                    colno=colno,
-                    end_colno=end_colno,
-                )
-            )
             for line in source.lines[line_index + 1 :]:
                 lines.append(space_prefix + line)
         if excinfo is not None:
@@ -993,52 +699,12 @@ class ExceptionInfoFormatter:
             lines.extend(self.get_exconly(excinfo, indent=indent, markall=True))
         return lines
 
-    def get_highlight_arrows_for_line(
-        self,
-        line: str,
-        raw_line: str,
-        lineno: int | None,
-        end_lineno: int | None,
-        colno: int | None,
-        end_colno: int | None,
-    ) -> list[str]:
-        """Return characters highlighting a source line.
-
-        Example with colno and end_colno pointing to the bar expression:
-                   "foo() + bar()"
-        returns    "        ^^^^^"
-        """
-        if lineno != end_lineno:
-            # Don't handle expressions that span multiple lines.
-            return []
-        if colno is None or end_colno is None:
-            # Can't do anything without column information.
-            return []
-
-        num_stripped_chars = len(raw_line) - len(line)
-
-        start_char_offset = _byte_offset_to_character_offset(raw_line, colno)
-        end_char_offset = _byte_offset_to_character_offset(raw_line, end_colno)
-        num_carets = end_char_offset - start_char_offset
-        # If the highlight would span the whole line, it is redundant, don't
-        # show it.
-        if num_carets >= len(line.strip()):
-            return []
-
-        highlights = "    "
-        highlights += " " * (start_char_offset - num_stripped_chars + 1)
-        highlights += "^" * num_carets
-        return [highlights]
-
     def get_exconly(
-        self,
-        excinfo: ExceptionInfo[BaseException],
-        indent: int = 4,
-        markall: bool = False,
-    ) -> list[str]:
+        self, excinfo: ExceptionInfo, indent: int = 4, markall: bool = False
+    ) -> List[str]:
         lines = []
         indentstr = " " * indent
-        # Get the real exception information out.
+        # get the real exception information out
         exlines = excinfo.exconly(tryshort=True).split("\n")
         failindent = self.fail_marker + indentstr[1:]
         for line in exlines:
@@ -1047,11 +713,9 @@ class ExceptionInfoFormatter:
                 failindent = indentstr
         return lines
 
-    def repr_locals(self, locals: Mapping[str, object]) -> ReprLocals | None:
+    def repr_locals(self, locals: Mapping[str, object]) -> Optional["ReprLocals"]:
         if self.showlocals:
             lines = []
-            # Variables starting with `@` are helpers injected by assertion
-            # rewriting, not user variables, so hide them.
             keys = [loc for loc in locals if loc[0] != "@"]
             keys.sort()
             for name in keys:
@@ -1066,8 +730,9 @@ class ExceptionInfoFormatter:
                         str_repr = saferepr(value)
                     else:
                         str_repr = safeformat(value)
-                    # if len(str_repr) < 70 or not isinstance(value, (list, tuple, dict)):
-                    lines.append(f"{name:<10} = {str_repr}")
+                    # if len(str_repr) < 70 or not isinstance(value,
+                    #                            (list, tuple, dict)):
+                    lines.append("{:<10} = {}".format(name, str_repr))
                     # else:
                     #    self._line("%-10s =\\" % (name,))
                     #    # XXX
@@ -1076,45 +741,26 @@ class ExceptionInfoFormatter:
         return None
 
     def repr_traceback_entry(
-        self,
-        entry: TracebackEntry | None,
-        excinfo: ExceptionInfo[BaseException] | None = None,
-    ) -> ReprEntry:
-        lines: list[str] = []
-        style = (
-            entry._repr_style
-            if entry is not None and entry._repr_style is not None
-            else self.style
-        )
-        if style in ("short", "long") and entry is not None:
+        self, entry: TracebackEntry, excinfo: Optional[ExceptionInfo] = None
+    ) -> "ReprEntry":
+        lines = []  # type: List[str]
+        style = entry._repr_style if entry._repr_style is not None else self.style
+        if style in ("short", "long"):
             source = self._getentrysource(entry)
             if source is None:
                 source = Source("???")
                 line_index = 0
-                end_line_index, colno, end_colno = None, None, None
             else:
-                line_index = entry.relline
-                end_line_index = entry.end_lineno_relative
-                colno = entry.colno
-                end_colno = entry.end_colno
+                line_index = entry.lineno - entry.getfirstlinesource()
             short = style == "short"
             reprargs = self.repr_args(entry) if not short else None
-            s = self.get_source(
-                source=source,
-                line_index=line_index,
-                excinfo=excinfo,
-                short=short,
-                end_line_index=end_line_index,
-                colno=colno,
-                end_colno=end_colno,
-            )
+            s = self.get_source(source, line_index, excinfo, short=short)
             lines.extend(s)
             if short:
-                message = f"in {entry.name}"
+                message = "in %s" % (entry.name)
             else:
-                message = (excinfo and excinfo.typename) or ""
-            entry_path = entry.path
-            path = self._makepath(entry_path)
+                message = excinfo and excinfo.typename or ""
+            path = self._makepath(entry.path)
             reprfileloc = ReprFileLocation(path, entry.lineno + 1, message)
             localsrepr = self.repr_locals(entry.locals)
             return ReprEntry(lines, reprargs, localsrepr, reprfileloc, style)
@@ -1127,153 +773,130 @@ class ExceptionInfoFormatter:
                 lines.extend(self.get_exconly(excinfo, indent=4))
             return ReprEntry(lines, None, None, None, style)
 
-    def _makepath(self, path: Path | str) -> str:
-        if not self.abspath and isinstance(path, Path):
+    def _makepath(self, path):
+        if not self.abspath:
             try:
-                np = bestrelpath(Path.cwd(), path)
+                np = py.path.local().bestrelpath(path)
             except OSError:
-                return str(path)
+                return path
             if len(np) < len(str(path)):
-                return np
-        return str(path)
+                path = np
+        return path
 
-    def repr_traceback(self, excinfo: ExceptionInfo[BaseException]) -> ReprTraceback:
-        traceback = filter_excinfo_traceback(self.tbfilter, excinfo)
+    def repr_traceback(self, excinfo: ExceptionInfo) -> "ReprTraceback":
+        traceback = excinfo.traceback
+        if self.tbfilter:
+            traceback = traceback.filter()
 
         if isinstance(excinfo.value, RecursionError):
             traceback, extraline = self._truncate_recursive_traceback(traceback)
         else:
             extraline = None
 
-        if not traceback:
-            if extraline is None:
-                extraline = "All traceback entries are hidden. Pass `--full-trace` to see hidden and internal frames."
-            entries = [self.repr_traceback_entry(None, excinfo)]
-            return ReprTraceback(entries, extraline, style=self.style)
-
         last = traceback[-1]
+        entries = []
         if self.style == "value":
-            entries = [self.repr_traceback_entry(last, excinfo)]
+            reprentry = self.repr_traceback_entry(last, excinfo)
+            entries.append(reprentry)
             return ReprTraceback(entries, None, style=self.style)
 
-        entries = [
-            self.repr_traceback_entry(entry, excinfo if last == entry else None)
-            for entry in traceback
-        ]
+        for index, entry in enumerate(traceback):
+            einfo = (last == entry) and excinfo or None
+            reprentry = self.repr_traceback_entry(entry, einfo)
+            entries.append(reprentry)
         return ReprTraceback(entries, extraline, style=self.style)
 
     def _truncate_recursive_traceback(
         self, traceback: Traceback
-    ) -> tuple[Traceback, str | None]:
-        """Truncate the given recursive traceback trying to find the starting
-        point of the recursion.
-
-        The detection is done by going through each traceback entry and
-        finding the point in which the locals of the frame are equal to the
-        locals of a previous frame (see ``recursionindex()``).
-
-        Handle the situation where the recursion process might raise an
-        exception (for example comparing numpy arrays using equality raises a
-        TypeError), in which case we do our best to warn the user of the
-        error and show a limited traceback.
+    ) -> Tuple[Traceback, Optional[str]]:
         """
-        max_frames = 10
+        Truncate the given recursive traceback trying to find the starting point
+        of the recursion.
+
+        The detection is done by going through each traceback entry and finding the
+        point in which the locals of the frame are equal to the locals of a previous frame (see ``recursionindex()``.
+
+        Handle the situation where the recursion process might raise an exception (for example
+        comparing numpy arrays using equality raises a TypeError), in which case we do our best to
+        warn the user of the error and show a limited traceback.
+        """
         try:
             recursionindex = traceback.recursionindex()
         except Exception as e:
-            extraline: str | None = (
+            max_frames = 10
+            extraline = (
                 "!!! Recursion error detected, but an error occurred locating the origin of recursion.\n"
                 "  The following exception happened when comparing locals in the stack frame:\n"
-                f"    {type(e).__name__}: {e!s}\n"
-                f"  Displaying first and last {max_frames} stack frames out of {len(traceback)}."
-            )
-            # Type ignored because adding two instances of a List subtype
+                "    {exc_type}: {exc_msg}\n"
+                "  Displaying first and last {max_frames} stack frames out of {total}."
+            ).format(
+                exc_type=type(e).__name__,
+                exc_msg=str(e),
+                max_frames=max_frames,
+                total=len(traceback),
+            )  # type: Optional[str]
+            # Type ignored because adding two instaces of a List subtype
             # currently incorrectly has type List instead of the subtype.
             traceback = traceback[:max_frames] + traceback[-max_frames:]  # type: ignore
         else:
             if recursionindex is not None:
                 extraline = "!!! Recursion detected (same locals & position)"
                 traceback = traceback[: recursionindex + 1]
-            elif self.tbfilter is not False and len(traceback) > 2 * max_frames:
-                # The origin of the recursion could not be pinned down (the frames
-                # differ), but rendering hundreds of near-identical entries is both
-                # slow and unreadable -- show the ends only, as above.
-                extraline = (
-                    "!!! Recursion error detected, but the origin of the recursion "
-                    "could not be located.\n"
-                    f"  Displaying first and last {max_frames} stack frames out of {len(traceback)}.\n"
-                    "  Pass `--full-trace` to see all frames."
-                )
-                # Type ignored for the same reason as above.
-                traceback = traceback[:max_frames] + traceback[-max_frames:]  # type: ignore
             else:
                 extraline = None
 
         return traceback, extraline
 
-    def repr_excinfo(self, excinfo: ExceptionInfo[BaseException]) -> ExceptionChainRepr:
-        repr_chain: list[tuple[ReprTraceback, ReprFileLocation | None, str | None]] = []
-        e: BaseException | None = excinfo.value
-        excinfo_: ExceptionInfo[BaseException] | None = excinfo
-        description = None
-        seen: set[int] = set()
+    def repr_excinfo(self, excinfo: ExceptionInfo) -> "ExceptionChainRepr":
+        repr_chain = (
+            []
+        )  # type: List[Tuple[ReprTraceback, Optional[ReprFileLocation], Optional[str]]]
+        e = excinfo.value
+        excinfo_ = excinfo  # type: Optional[ExceptionInfo]
+        descr = None
+        seen = set()  # type: Set[int]
         while e is not None and id(e) not in seen:
             seen.add(id(e))
-
             if excinfo_:
-                # Fall back to native traceback as a temporary workaround until
-                # full support for exception groups added to ExceptionInfo.
-                # See https://github.com/pytest-dev/pytest/issues/9159
-                reprtraceback: ReprTraceback | ReprTracebackNative
-                if isinstance(e, BaseExceptionGroup):
-                    traceback = filter_excinfo_traceback(self.tbfilter, excinfo)
-                    extraline = (
-                        "All traceback entries are hidden. Pass `--full-trace` to see hidden and internal frames."
-                        if not traceback
-                        else None
-                    )
-                    tb_exc = TracebackException.from_exception(excinfo.value)
-                    _filter_tracebackexception(tb_exc, excinfo.value, self.tbfilter)
-                    reprtraceback = ReprTracebackNative(
-                        list(tb_exc.format()),
-                        extraline=extraline,
-                    )
-
-                else:
-                    reprtraceback = self.repr_traceback(excinfo_)
-                reprcrash = excinfo_._getreprcrash()
+                reprtraceback = self.repr_traceback(excinfo_)
+                reprcrash = (
+                    excinfo_._getreprcrash() if self.style != "value" else None
+                )  # type: Optional[ReprFileLocation]
             else:
-                # Fallback to native repr if the exception doesn't have a traceback:
-                # ExceptionInfo objects require a full traceback to work.
+                # fallback to native repr if the exception doesn't have a traceback:
+                # ExceptionInfo objects require a full traceback to work
                 reprtraceback = ReprTracebackNative(
-                    format_exception(type(e), e, None, chain=False)
+                    traceback.format_exception(type(e), e, None)
                 )
                 reprcrash = None
-            repr_chain.append((reprtraceback, reprcrash, description))
 
-            if isinstance(e, BaseExceptionGroup) and self.chain:
-                e = None
-            elif e.__cause__ is not None and self.chain:
+            repr_chain += [(reprtraceback, reprcrash, descr)]
+            if e.__cause__ is not None and self.chain:
                 e = e.__cause__
-                excinfo_ = ExceptionInfo.from_exception(e) if e.__traceback__ else None
-                description = "The above exception was the direct cause of the following exception:"
+                excinfo_ = (
+                    ExceptionInfo((type(e), e, e.__traceback__))
+                    if e.__traceback__
+                    else None
+                )
+                descr = "The above exception was the direct cause of the following exception:"
             elif (
                 e.__context__ is not None and not e.__suppress_context__ and self.chain
             ):
                 e = e.__context__
-                excinfo_ = ExceptionInfo.from_exception(e) if e.__traceback__ else None
-                description = "During handling of the above exception, another exception occurred:"
+                excinfo_ = (
+                    ExceptionInfo((type(e), e, e.__traceback__))
+                    if e.__traceback__
+                    else None
+                )
+                descr = "During handling of the above exception, another exception occurred:"
             else:
                 e = None
         repr_chain.reverse()
         return ExceptionChainRepr(repr_chain)
 
 
-@dataclasses.dataclass(eq=False)
+@attr.s(**{ATTRS_EQ_FIELD: False})  # type: ignore
 class TerminalRepr:
-    """Base class for terminal representations -- pieces of data that display
-    themselves to a terminal."""
-
     def __str__(self) -> str:
         # FYI this is called from pytest-xdist's serialization of exception
         # information.
@@ -1283,28 +906,21 @@ class TerminalRepr:
         return io.getvalue().strip()
 
     def __repr__(self) -> str:
-        return f"<{self.__class__} instance at {id(self):0x}>"
+        return "<{} instance at {:0x}>".format(self.__class__, id(self))
 
     def toterminal(self, tw: TerminalWriter) -> None:
         raise NotImplementedError()
 
 
-@dataclasses.dataclass(eq=False)
+# This class is abstract -- only subclasses are instantiated.
+@attr.s(**{ATTRS_EQ_FIELD: False})  # type: ignore
 class ExceptionRepr(TerminalRepr):
-    """Base class for exception terminal representations.
+    # Provided by in subclasses.
+    reprcrash = None  # type: Optional[ReprFileLocation]
+    reprtraceback = None  # type: ReprTraceback
 
-    The representation generally contains:
-    - The exception traceback (`reprtraceback`)
-    - The exception message and location (`reprcrash`)
-    - Separated, titled sections with additional data (pytest core doesn't use
-      this currently).
-    """
-
-    reprtraceback: ReprTraceback
-    reprcrash: ReprFileLocation | None
-    sections: list[tuple[str, str, str]] = dataclasses.field(
-        init=False, default_factory=list
-    )
+    def __attrs_post_init__(self) -> None:
+        self.sections = []  # type: List[Tuple[str, str, str]]
 
     def addsection(self, name: str, content: str, sep: str = "-") -> None:
         self.sections.append((name, content, sep))
@@ -1315,66 +931,60 @@ class ExceptionRepr(TerminalRepr):
             tw.line(content)
 
 
-@dataclasses.dataclass(eq=False)
+@attr.s(**{ATTRS_EQ_FIELD: False})  # type: ignore
 class ExceptionChainRepr(ExceptionRepr):
-    """A chain of exceptions, separated by descriptions (e.g. "The above
-    exception was the direct cause of the following exception")."""
+    chain = attr.ib(
+        type=Sequence[
+            Tuple["ReprTraceback", Optional["ReprFileLocation"], Optional[str]]
+        ]
+    )
 
-    chain: Sequence[tuple[ReprTraceback, ReprFileLocation | None, str | None]]
-
-    def __init__(
-        self,
-        chain: Sequence[tuple[ReprTraceback, ReprFileLocation | None, str | None]],
-    ) -> None:
+    def __attrs_post_init__(self) -> None:
+        super().__attrs_post_init__()
         # reprcrash and reprtraceback of the outermost (the newest) exception
-        # in the chain.
-        super().__init__(
-            reprtraceback=chain[-1][0],
-            reprcrash=chain[-1][1],
-        )
-        self.chain = chain
+        # in the chain
+        self.reprtraceback = self.chain[-1][0]
+        self.reprcrash = self.chain[-1][1]
 
     def toterminal(self, tw: TerminalWriter) -> None:
-        for reprtraceback, reprcrash, description in self.chain:
-            reprtraceback.toterminal(tw)
-            if description is not None:
+        for element in self.chain:
+            element[0].toterminal(tw)
+            if element[2] is not None:
                 tw.line("")
-                tw.line(description, yellow=True)
+                tw.line(element[2], yellow=True)
         super().toterminal(tw)
 
 
-@dataclasses.dataclass(eq=False)
+@attr.s(**{ATTRS_EQ_FIELD: False})  # type: ignore
 class ReprExceptionInfo(ExceptionRepr):
-    """A single exception with optional extra details (function arguments,
-    function locals, file location) and possible extra line and sections emitted
-    at the end."""
+    reprtraceback = attr.ib(type="ReprTraceback")
+    reprcrash = attr.ib(type="ReprFileLocation")
 
     def toterminal(self, tw: TerminalWriter) -> None:
         self.reprtraceback.toterminal(tw)
         super().toterminal(tw)
 
 
-@dataclasses.dataclass(eq=False)
+@attr.s(**{ATTRS_EQ_FIELD: False})  # type: ignore
 class ReprTraceback(TerminalRepr):
-    """A traceback with optional extra details (function arguments, function
-    locals, file location) and possible extra line emitted at the end."""
+    reprentries = attr.ib(type=Sequence[Union["ReprEntry", "ReprEntryNative"]])
+    extraline = attr.ib(type=Optional[str])
+    style = attr.ib(type="_TracebackStyle")
 
-    reprentries: Sequence[ReprEntry | ReprEntryNative]
-    extraline: str | None
-    style: TracebackStyle
-
-    entrysep: ClassVar = "_ "
+    entrysep = "_ "
 
     def toterminal(self, tw: TerminalWriter) -> None:
-        # The entries might have different styles.
+        # the entries might have different styles
         for i, entry in enumerate(self.reprentries):
             if entry.style == "long":
                 tw.line("")
             entry.toterminal(tw)
             if i < len(self.reprentries) - 1:
                 next_entry = self.reprentries[i + 1]
-                if entry.style == "long" or (
-                    entry.style == "short" and next_entry.style == "long"
+                if (
+                    entry.style == "long"
+                    or entry.style == "short"
+                    and next_entry.style == "long"
                 ):
                     tw.sep(self.entrysep)
 
@@ -1383,50 +993,31 @@ class ReprTraceback(TerminalRepr):
 
 
 class ReprTracebackNative(ReprTraceback):
-    """A traceback in native style.
-
-    The lines are emitted as is; uses a single entry for the entire native
-    traceback.
-    """
-
-    def __init__(self, tblines: Sequence[str], *, extraline: str | None = None) -> None:
-        self.reprentries = [ReprEntryNative(tblines)]
-        self.extraline = extraline
+    def __init__(self, tblines: Sequence[str]) -> None:
         self.style = "native"
+        self.reprentries = [ReprEntryNative(tblines)]
+        self.extraline = None
 
 
-@dataclasses.dataclass(eq=False)
+@attr.s(**{ATTRS_EQ_FIELD: False})  # type: ignore
 class ReprEntryNative(TerminalRepr):
-    """An entry in a traceback in native style.
-
-    Emits the lines as is. The lines are assumed to include the line separators.
-
-    [Note that we currently use a single "entry" for the entire native
-    traceback, so this is a bit misleading, but there's no point trying to parse
-    or split a native traceback.]
-    """
-
-    lines: Sequence[str]
-
-    style: ClassVar[TracebackStyle] = "native"
+    lines = attr.ib(type=Sequence[str])
+    style = "native"  # type: _TracebackStyle
 
     def toterminal(self, tw: TerminalWriter) -> None:
         tw.write("".join(self.lines))
 
 
-@dataclasses.dataclass(eq=False)
+@attr.s(**{ATTRS_EQ_FIELD: False})  # type: ignore
 class ReprEntry(TerminalRepr):
-    """An entry in a traceback with possible extra details (function arguments,
-    function locals, source snippet, function's file and line)."""
-
-    lines: Sequence[str]
-    reprfuncargs: ReprFuncArgs | None
-    reprlocals: ReprLocals | None
-    reprfileloc: ReprFileLocation | None
-    style: TracebackStyle
+    lines = attr.ib(type=Sequence[str])
+    reprfuncargs = attr.ib(type=Optional["ReprFuncArgs"])
+    reprlocals = attr.ib(type=Optional["ReprLocals"])
+    reprfileloc = attr.ib(type=Optional["ReprFileLocation"])
+    style = attr.ib(type="_TracebackStyle")
 
     def _write_entry_lines(self, tw: TerminalWriter) -> None:
-        """Write the source code portions of a list of traceback entries with syntax highlighting.
+        """Writes the source code portions of a list of traceback entries with syntax highlighting.
 
         Usually entries are lines like these:
 
@@ -1438,35 +1029,34 @@ class ReprEntry(TerminalRepr):
         the "E" prefix) using syntax highlighting, taking care to not highlighting the ">"
         character, as doing so might break line continuations.
         """
-        if not self.lines:
-            return
 
-        if self.style == "value":
-            # Using tw.write instead of tw.line for testing purposes due to TWMock implementation;
-            # lines written with TWMock.line and TWMock._write_source cannot be distinguished
-            # from each other, whereas lines written with TWMock.write are marked with TWMock.WRITE
-            for line in self.lines:
-                tw.write(line)
-                tw.write("\n")
+        if not self.lines:
             return
 
         # separate indents and source lines that are not failures: we want to
         # highlight the code but not the indentation, which may contain markers
         # such as ">   assert 0"
-        fail_marker = f"{ExceptionInfoFormatter.fail_marker}   "
+        fail_marker = "{}   ".format(FormattedExcinfo.fail_marker)
         indent_size = len(fail_marker)
-        indents: list[str] = []
-        source_lines: list[str] = []
-        failure_lines: list[str] = []
-        for index, line in enumerate(self.lines):
-            is_failure_line = line.startswith(fail_marker)
-            if is_failure_line:
-                # from this point on all lines are considered part of the failure
-                failure_lines.extend(self.lines[index:])
-                break
+        indents = []
+        source_lines = []
+        failure_lines = []
+        seeing_failures = False
+        for line in self.lines:
+            is_source_line = not line.startswith(fail_marker)
+            if is_source_line:
+                assert not seeing_failures, (
+                    "Unexpected failure lines between source lines:\n"
+                    + "\n".join(self.lines)
+                )
+                if self.style == "value":
+                    source_lines.append(line)
+                else:
+                    indents.append(line[:indent_size])
+                    source_lines.append(line[indent_size:])
             else:
-                indents.append(line[:indent_size])
-                source_lines.append(line[indent_size:])
+                seeing_failures = True
+                failure_lines.append(line)
 
         tw._write_source(source_lines, indents)
 
@@ -1476,8 +1066,8 @@ class ReprEntry(TerminalRepr):
 
     def toterminal(self, tw: TerminalWriter) -> None:
         if self.style == "short":
-            if self.reprfileloc:
-                self.reprfileloc.toterminal(tw)
+            assert self.reprfileloc is not None
+            self.reprfileloc.toterminal(tw)
             self._write_entry_lines(tw)
             if self.reprlocals:
                 self.reprlocals.toterminal(tw, indent=" " * 8)
@@ -1502,52 +1092,41 @@ class ReprEntry(TerminalRepr):
         )
 
 
-@dataclasses.dataclass(eq=False)
+@attr.s(**{ATTRS_EQ_FIELD: False})  # type: ignore
 class ReprFileLocation(TerminalRepr):
-    """A message at a file location, using the `<path>:<lineno>: <message>`
-    format that most editors understand.
-
-    Only the first line of the message is emitted.
-    """
-
-    path: str
-    lineno: int
-    message: str
-
-    def __post_init__(self) -> None:
-        self.path = str(self.path)
+    path = attr.ib(type=str, converter=str)
+    lineno = attr.ib(type=int)
+    message = attr.ib(type=str)
 
     def toterminal(self, tw: TerminalWriter) -> None:
+        # filename and lineno output for each entry,
+        # using an output format that most editors understand
         msg = self.message
         i = msg.find("\n")
         if i != -1:
             msg = msg[:i]
         tw.write(self.path, bold=True, red=True)
-        tw.line(f":{self.lineno}: {msg}")
+        tw.line(":{}: {}".format(self.lineno, msg))
 
 
-@dataclasses.dataclass(eq=False)
+@attr.s(**{ATTRS_EQ_FIELD: False})  # type: ignore
 class ReprLocals(TerminalRepr):
-    """Function local variables (pre-formatted)."""
+    lines = attr.ib(type=Sequence[str])
 
-    lines: Sequence[str]
-
-    def toterminal(self, tw: TerminalWriter, indent: str = "") -> None:
+    def toterminal(self, tw: TerminalWriter, indent="") -> None:
         for line in self.lines:
             tw.line(indent + line)
 
 
-@dataclasses.dataclass(eq=False)
+@attr.s(**{ATTRS_EQ_FIELD: False})  # type: ignore
 class ReprFuncArgs(TerminalRepr):
-    """Function arguments - name = value, comma separated."""
-
-    args: Sequence[tuple[str, object]]
+    args = attr.ib(type=Sequence[Tuple[str, object]])
 
     def toterminal(self, tw: TerminalWriter) -> None:
         if self.args:
             linesofar = ""
             for name, value in self.args:
-                ns = f"{name} = {value}"
+                ns = "{} = {}".format(name, value)
                 if len(ns) + len(linesofar) + 2 > tw.fullwidth:
                     if linesofar:
                         tw.line(linesofar)
@@ -1562,7 +1141,7 @@ class ReprFuncArgs(TerminalRepr):
             tw.line("")
 
 
-def getfslineno(obj: object) -> tuple[str | Path, int]:
+def getfslineno(obj: object) -> Tuple[Union[str, py.path.local], int]:
     """Return source location (path, lineno) for the given object.
 
     If the source cannot be determined return ("", -1).
@@ -1574,17 +1153,17 @@ def getfslineno(obj: object) -> tuple[str | Path, int]:
     #       in 6ec13a2b9.  It ("place_as") appears to be something very custom.
     obj = get_real_func(obj)
     if hasattr(obj, "place_as"):
-        obj = obj.place_as
+        obj = obj.place_as  # type: ignore[attr-defined]
 
     try:
-        code = Code.from_function(obj)
+        code = Code(obj)
     except TypeError:
         try:
             fn = inspect.getsourcefile(obj) or inspect.getfile(obj)  # type: ignore[arg-type]
         except TypeError:
             return "", -1
 
-        fspath = (fn and absolutepath(fn)) or ""
+        fspath = fn and py.path.local(fn) or ""
         lineno = -1
         if fspath:
             try:
@@ -1596,22 +1175,17 @@ def getfslineno(obj: object) -> tuple[str | Path, int]:
     return code.path, code.firstlineno
 
 
-def _byte_offset_to_character_offset(str, offset):
-    """Converts a byte based offset in a string to a code-point."""
-    as_utf8 = str.encode("utf-8")
-    return len(as_utf8[:offset].decode("utf-8", errors="replace"))
-
-
-# Relative paths that we use to filter traceback entries from appearing to the user;
-# see filter_traceback.
+# relative paths that we use to filter traceback entries from appearing to the user;
+# see filter_traceback
 # note: if we need to add more paths than what we have now we should probably use a list
-# for better maintenance.
+# for better maintenance
 
-_PLUGGY_DIR = Path(pluggy.__file__.rstrip("oc"))
+_PLUGGY_DIR = py.path.local(pluggy.__file__.rstrip("oc"))
 # pluggy is either a package or a single module depending on the version
-if _PLUGGY_DIR.name == "__init__.py":
-    _PLUGGY_DIR = _PLUGGY_DIR.parent
-_PYTEST_DIR = Path(_pytest.__file__).parent
+if _PLUGGY_DIR.basename == "__init__.py":
+    _PLUGGY_DIR = _PLUGGY_DIR.dirpath()
+_PYTEST_DIR = py.path.local(_pytest.__file__).dirpath()
+_PY_DIR = py.path.local(py.__file__).dirpath()
 
 
 def filter_traceback(entry: TracebackEntry) -> bool:
@@ -1623,68 +1197,15 @@ def filter_traceback(entry: TracebackEntry) -> bool:
     * internal traceback from pytest or its internal libraries, py and pluggy.
     """
     # entry.path might sometimes return a str object when the entry
-    # points to dynamically generated code.
-    # See https://bitbucket.org/pytest-dev/py/issues/71.
+    # points to dynamically generated code
+    # see https://bitbucket.org/pytest-dev/py/issues/71
     raw_filename = entry.frame.code.raw.co_filename
     is_generated = "<" in raw_filename and ">" in raw_filename
     if is_generated:
         return False
-
     # entry.path might point to a non-existing file, in which case it will
-    # also return a str object. See #1133.
-    p = Path(entry.path)
-
-    parents = p.parents
-    if _PLUGGY_DIR in parents:
-        return False
-    if _PYTEST_DIR in parents:
-        return False
-
-    return True
-
-
-def filter_excinfo_traceback(
-    tbfilter: TracebackFilter, excinfo: ExceptionInfo[BaseException]
-) -> Traceback:
-    """Filter the exception traceback in ``excinfo`` according to ``tbfilter``."""
-    if callable(tbfilter):
-        return tbfilter(excinfo)
-    elif tbfilter:
-        return excinfo.traceback.filter(excinfo)
-    else:
-        return excinfo.traceback
-
-
-def _filter_tracebackexception(
-    tb_exc: TracebackException,
-    e: BaseException,
-    tbfilter: TracebackFilter,
-) -> None:
-    """Filter a ``TracebackException`` in-place, respecting ``__tracebackhide__``.
-
-    This is used to filter native-style tracebacks (currently the only style
-    used for ``BaseExceptionGroup``) without mutating the original exception
-    objects. It recurses into exception group sub-exceptions and into
-    ``__cause__`` / ``__context__`` chains.
-
-    Frames are matched by ``(filename, lineno)``: ``TracebackEntry._rawentry.tb_lineno``
-    is 1-based absolute, matching ``FrameSummary.lineno``.
-    """
-    if e.__traceback__ is not None:
-        excinfo = ExceptionInfo.from_exception(e)
-        filtered = filter_excinfo_traceback(tbfilter, excinfo)
-        kept = {
-            (str(entry.frame.code.path), entry._rawentry.tb_lineno)
-            for entry in filtered
-        }
-        tb_exc.stack = StackSummary.from_list(
-            [fs for fs in tb_exc.stack if (fs.filename, fs.lineno) in kept]
-        )
-    if isinstance(e, BaseExceptionGroup):
-        sub_tb_excs = getattr(tb_exc, "exceptions", None) or []
-        for sub_tb_exc, sub_e in zip(sub_tb_excs, e.exceptions, strict=True):
-            _filter_tracebackexception(sub_tb_exc, sub_e, tbfilter)
-    if tb_exc.__cause__ is not None and e.__cause__ is not None:
-        _filter_tracebackexception(tb_exc.__cause__, e.__cause__, tbfilter)
-    if tb_exc.__context__ is not None and e.__context__ is not None:
-        _filter_tracebackexception(tb_exc.__context__, e.__context__, tbfilter)
+    # also return a str object. see #1133
+    p = py.path.local(entry.path)
+    return (
+        not p.relto(_PLUGGY_DIR) and not p.relto(_PYTEST_DIR) and not p.relto(_PY_DIR)
+    )

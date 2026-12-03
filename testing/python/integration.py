@@ -1,11 +1,77 @@
-# mypy: allow-untyped-defs
-from __future__ import annotations
+from typing import Any
 
-from _pytest._code import getfslineno
-from _pytest.fixtures import getfixturemarker
-from _pytest.pytester import Pytester
-from _pytest.python import Function
 import pytest
+from _pytest import python
+from _pytest import runner
+
+
+class TestOEJSKITSpecials:
+    def test_funcarg_non_pycollectobj(
+        self, testdir, recwarn
+    ) -> None:  # rough jstests usage
+        testdir.makeconftest(
+            """
+            import pytest
+            def pytest_pycollect_makeitem(collector, name, obj):
+                if name == "MyClass":
+                    return MyCollector.from_parent(collector, name=name)
+            class MyCollector(pytest.Collector):
+                def reportinfo(self):
+                    return self.fspath, 3, "xyz"
+        """
+        )
+        modcol = testdir.getmodulecol(
+            """
+            import pytest
+            @pytest.fixture
+            def arg1(request):
+                return 42
+            class MyClass(object):
+                pass
+        """
+        )
+        # this hook finds funcarg factories
+        rep = runner.collect_one_node(collector=modcol)
+        # TODO: Don't treat as Any.
+        clscol = rep.result[0]  # type: Any
+        clscol.obj = lambda arg1: None
+        clscol.funcargs = {}
+        pytest._fillfuncargs(clscol)
+        assert clscol.funcargs["arg1"] == 42
+
+    def test_autouse_fixture(self, testdir, recwarn) -> None:  # rough jstests usage
+        testdir.makeconftest(
+            """
+            import pytest
+            def pytest_pycollect_makeitem(collector, name, obj):
+                if name == "MyClass":
+                    return MyCollector.from_parent(collector, name=name)
+            class MyCollector(pytest.Collector):
+                def reportinfo(self):
+                    return self.fspath, 3, "xyz"
+        """
+        )
+        modcol = testdir.getmodulecol(
+            """
+            import pytest
+            @pytest.fixture(autouse=True)
+            def hello():
+                pass
+            @pytest.fixture
+            def arg1(request):
+                return 42
+            class MyClass(object):
+                pass
+        """
+        )
+        # this hook finds funcarg factories
+        rep = runner.collect_one_node(modcol)
+        # TODO: Don't treat as Any.
+        clscol = rep.result[0]  # type: Any
+        clscol.obj = lambda: None
+        clscol.funcargs = {}
+        pytest._fillfuncargs(clscol)
+        assert not clscol.funcargs
 
 
 def test_wrapped_getfslineno() -> None:
@@ -21,8 +87,8 @@ def test_wrapped_getfslineno() -> None:
     def wrapped_func(x, y, z):
         pass
 
-    _fs, lineno = getfslineno(wrapped_func)
-    _fs2, lineno2 = getfslineno(wrap)
+    fs, lineno = python.getfslineno(wrapped_func)
+    fs2, lineno2 = python.getfslineno(wrap)
     assert lineno > lineno2, "getfslineno does not unwrap correctly"
 
 
@@ -45,9 +111,8 @@ class TestMockDecoration:
         assert values == ("x",)
 
     def test_getfuncargnames_patching(self):
-        from unittest.mock import patch
-
         from _pytest.compat import getfuncargnames
+        from unittest.mock import patch
 
         class T:
             def original(self, x, y, z):
@@ -60,8 +125,8 @@ class TestMockDecoration:
         values = getfuncargnames(f)
         assert values == ("y", "z")
 
-    def test_unittest_mock(self, pytester: Pytester) -> None:
-        pytester.makepyfile(
+    def test_unittest_mock(self, testdir):
+        testdir.makepyfile(
             """
             import unittest.mock
             class T(unittest.TestCase):
@@ -72,11 +137,11 @@ class TestMockDecoration:
                     abspath.assert_any_call("hello")
         """
         )
-        reprec = pytester.inline_run()
+        reprec = testdir.inline_run()
         reprec.assertoutcome(passed=1)
 
-    def test_unittest_mock_and_fixture(self, pytester: Pytester) -> None:
-        pytester.makepyfile(
+    def test_unittest_mock_and_fixture(self, testdir):
+        testdir.makepyfile(
             """
             import os.path
             import unittest.mock
@@ -93,12 +158,12 @@ class TestMockDecoration:
                 os.path.abspath("hello")
         """
         )
-        reprec = pytester.inline_run()
+        reprec = testdir.inline_run()
         reprec.assertoutcome(passed=1)
 
-    def test_unittest_mock_and_pypi_mock(self, pytester: Pytester) -> None:
+    def test_unittest_mock_and_pypi_mock(self, testdir):
         pytest.importorskip("mock", "1.0.1")
-        pytester.makepyfile(
+        testdir.makepyfile(
             """
             import mock
             import unittest.mock
@@ -116,15 +181,15 @@ class TestMockDecoration:
                     abspath.assert_any_call("hello")
         """
         )
-        reprec = pytester.inline_run()
+        reprec = testdir.inline_run()
         reprec.assertoutcome(passed=2)
 
-    def test_mock_sentinel_check_against_numpy_like(self, pytester: Pytester) -> None:
+    def test_mock_sentinel_check_against_numpy_like(self, testdir):
         """Ensure our function that detects mock arguments compares against sentinels using
         identity to circumvent objects which can't be compared with equality against others
         in a truth context, like with numpy arrays (#5606).
         """
-        pytester.makepyfile(
+        testdir.makepyfile(
             dummy="""
             class NumpyLike:
                 def __init__(self, value):
@@ -134,7 +199,7 @@ class TestMockDecoration:
             FOO = NumpyLike(10)
         """
         )
-        pytester.makepyfile(
+        testdir.makepyfile(
             """
             from unittest.mock import patch
             import dummy
@@ -144,12 +209,12 @@ class TestMockDecoration:
                     assert dummy.FOO.value == 50
         """
         )
-        reprec = pytester.inline_run()
+        reprec = testdir.inline_run()
         reprec.assertoutcome(passed=1)
 
-    def test_mock(self, pytester: Pytester) -> None:
+    def test_mock(self, testdir):
         pytest.importorskip("mock", "1.0.1")
-        pytester.makepyfile(
+        testdir.makepyfile(
             """
             import os
             import unittest
@@ -165,24 +230,24 @@ class TestMockDecoration:
             @mock.patch("os.path.abspath")
             @mock.patch("os.path.normpath")
             @mock.patch("os.path.basename", new=mock_basename)
-            def test_something(normpath, abspath, tmp_path):
+            def test_someting(normpath, abspath, tmpdir):
                 abspath.return_value = "this"
                 os.path.normpath(os.path.abspath("hello"))
                 normpath.assert_any_call("this")
                 assert os.path.basename("123") == "mock_basename"
         """
         )
-        reprec = pytester.inline_run()
+        reprec = testdir.inline_run()
         reprec.assertoutcome(passed=2)
         calls = reprec.getcalls("pytest_runtest_logreport")
         funcnames = [
             call.report.location[2] for call in calls if call.report.when == "call"
         ]
-        assert funcnames == ["T.test_hello", "test_something"]
+        assert funcnames == ["T.test_hello", "test_someting"]
 
-    def test_mock_sorting(self, pytester: Pytester) -> None:
+    def test_mock_sorting(self, testdir):
         pytest.importorskip("mock", "1.0.1")
-        pytester.makepyfile(
+        testdir.makepyfile(
             """
             import os
             import mock
@@ -198,15 +263,15 @@ class TestMockDecoration:
                 pass
         """
         )
-        reprec = pytester.inline_run()
+        reprec = testdir.inline_run()
         calls = reprec.getreports("pytest_runtest_logreport")
         calls = [x for x in calls if x.when == "call"]
         names = [x.nodeid.split("::")[-1] for x in calls]
         assert names == ["test_one", "test_two", "test_three"]
 
-    def test_mock_double_patch_issue473(self, pytester: Pytester) -> None:
+    def test_mock_double_patch_issue473(self, testdir):
         pytest.importorskip("mock", "1.0.1")
-        pytester.makepyfile(
+        testdir.makepyfile(
             """
             from mock import patch
             from pytest import mark
@@ -219,13 +284,13 @@ class TestMockDecoration:
                     pass
         """
         )
-        reprec = pytester.inline_run()
+        reprec = testdir.inline_run()
         reprec.assertoutcome(passed=1)
 
 
 class TestReRunTests:
-    def test_rerun(self, pytester: Pytester) -> None:
-        pytester.makeconftest(
+    def test_rerun(self, testdir):
+        testdir.makeconftest(
             """
             from _pytest.runner import runtestprotocol
             def pytest_runtest_protocol(item, nextitem):
@@ -233,7 +298,7 @@ class TestReRunTests:
                 runtestprotocol(item, log=True, nextitem=nextitem)
         """
         )
-        pytester.makepyfile(
+        testdir.makepyfile(
             """
             import pytest
             count = 0
@@ -249,7 +314,7 @@ class TestReRunTests:
                 pass
         """
         )
-        result = pytester.runpytest("-s")
+        result = testdir.runpytest("-s")
         result.stdout.fnmatch_lines(
             """
             *fix count 0*
@@ -266,27 +331,26 @@ class TestReRunTests:
 def test_pytestconfig_is_session_scoped() -> None:
     from _pytest.fixtures import pytestconfig
 
-    marker = getfixturemarker(pytestconfig)
-    assert marker is not None
+    marker = pytestconfig._pytestfixturefunction  # type: ignore
     assert marker.scope == "session"
 
 
 class TestNoselikeTestAttribute:
-    def test_module_with_global_test(self, pytester: Pytester) -> None:
-        pytester.makepyfile(
+    def test_module_with_global_test(self, testdir):
+        testdir.makepyfile(
             """
             __test__ = False
             def test_hello():
                 pass
         """
         )
-        reprec = pytester.inline_run()
+        reprec = testdir.inline_run()
         assert not reprec.getfailedcollections()
         calls = reprec.getreports("pytest_runtest_logreport")
         assert not calls
 
-    def test_class_and_method(self, pytester: Pytester) -> None:
-        pytester.makepyfile(
+    def test_class_and_method(self, testdir):
+        testdir.makepyfile(
             """
             __test__ = True
             def test_func():
@@ -299,13 +363,13 @@ class TestNoselikeTestAttribute:
                     pass
         """
         )
-        reprec = pytester.inline_run()
+        reprec = testdir.inline_run()
         assert not reprec.getfailedcollections()
         calls = reprec.getreports("pytest_runtest_logreport")
         assert not calls
 
-    def test_unittest_class(self, pytester: Pytester) -> None:
-        pytester.makepyfile(
+    def test_unittest_class(self, testdir):
+        testdir.makepyfile(
             """
             import unittest
             class TC(unittest.TestCase):
@@ -317,20 +381,20 @@ class TestNoselikeTestAttribute:
                     pass
         """
         )
-        reprec = pytester.inline_run()
+        reprec = testdir.inline_run()
         assert not reprec.getfailedcollections()
         call = reprec.getcalls("pytest_collection_modifyitems")[0]
         assert len(call.items) == 1
         assert call.items[0].cls.__name__ == "TC"
 
-    def test_class_with_nasty_getattr(self, pytester: Pytester) -> None:
+    def test_class_with_nasty_getattr(self, testdir):
         """Make sure we handle classes with a custom nasty __getattr__ right.
 
         With a custom __getattr__ which e.g. returns a function (like with a
         RPC wrapper), we shouldn't assume this meant "__test__ = True".
         """
         # https://github.com/pytest-dev/pytest/issues/1204
-        pytester.makepyfile(
+        testdir.makepyfile(
             """
             class MetaModel(type):
 
@@ -349,7 +413,7 @@ class TestNoselikeTestAttribute:
                     pass
         """
         )
-        reprec = pytester.inline_run()
+        reprec = testdir.inline_run()
         assert not reprec.getfailedcollections()
         call = reprec.getcalls("pytest_collection_modifyitems")[0]
         assert not call.items
@@ -358,8 +422,8 @@ class TestNoselikeTestAttribute:
 class TestParameterize:
     """#351"""
 
-    def test_idfn_marker(self, pytester: Pytester) -> None:
-        pytester.makepyfile(
+    def test_idfn_marker(self, testdir):
+        testdir.makepyfile(
             """
             import pytest
 
@@ -376,11 +440,11 @@ class TestParameterize:
                 pass
         """
         )
-        res = pytester.runpytest("--collect-only")
+        res = testdir.runpytest("--collect-only")
         res.stdout.fnmatch_lines(["*spam-2*", "*ham-2*"])
 
-    def test_idfn_fixture(self, pytester: Pytester) -> None:
-        pytester.makepyfile(
+    def test_idfn_fixture(self, testdir):
+        testdir.makepyfile(
             """
             import pytest
 
@@ -404,62 +468,5 @@ class TestParameterize:
                 pass
         """
         )
-        res = pytester.runpytest("--collect-only")
+        res = testdir.runpytest("--collect-only")
         res.stdout.fnmatch_lines(["*spam-2*", "*ham-2*"])
-
-    def test_param_rejects_usefixtures(self, pytester: Pytester) -> None:
-        pytester.makepyfile(
-            """
-            import pytest
-
-            @pytest.mark.parametrize("x", [
-                pytest.param(1, marks=[pytest.mark.usefixtures("foo")]),
-            ])
-            def test_foo(x):
-                pass
-        """
-        )
-        res = pytester.runpytest("--collect-only")
-        res.stdout.fnmatch_lines(
-            ["*test_param_rejects_usefixtures.py:4*", "*pytest.param(*"]
-        )
-
-
-def test_function_instance(pytester: Pytester) -> None:
-    items = pytester.getitems(
-        """
-        def test_func(): pass
-
-        class TestIt:
-            def test_method(self): pass
-
-            @classmethod
-            def test_class(cls): pass
-
-            @staticmethod
-            def test_static(): pass
-        """
-    )
-    assert len(items) == 4
-
-    assert isinstance(items[0], Function)
-    assert items[0].name == "test_func"
-    assert items[0].instance is None
-
-    assert isinstance(items[1], Function)
-    assert items[1].name == "test_method"
-    assert items[1].instance is not None
-    assert items[1].instance.__class__.__name__ == "TestIt"
-
-    # Even class and static methods get an instance!
-    # This is the instance used for bound fixture methods, which
-    # class/staticmethod tests are perfectly able to request.
-    assert isinstance(items[2], Function)
-    assert items[2].name == "test_class"
-    assert items[2].instance is not None
-
-    assert isinstance(items[3], Function)
-    assert items[3].name == "test_static"
-    assert items[3].instance is not None
-
-    assert items[1].instance is not items[2].instance is not items[3].instance

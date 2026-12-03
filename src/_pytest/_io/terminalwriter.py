@@ -1,25 +1,11 @@
 """Helper functions for writing to terminals and files."""
-
-from __future__ import annotations
-
-from collections.abc import Sequence
 import os
 import shutil
 import sys
-from typing import final
-from typing import Literal
+from typing import Optional
+from typing import Sequence
 from typing import TextIO
 
-import pygments
-from pygments.formatter import Formatter
-from pygments.formatters.terminal import TerminalFormatter
-from pygments.formatters.terminal256 import Terminal256Formatter
-from pygments.formatters.terminal256 import TerminalTrueColorFormatter
-from pygments.lexer import Lexer
-from pygments.lexers.diff import DiffLexer
-from pygments.lexers.python import PythonLexer
-
-from ..compat import assert_never
 from .wcwidth import wcswidth
 
 
@@ -41,16 +27,15 @@ def should_do_markup(file: TextIO) -> bool:
         return True
     if os.environ.get("PY_COLORS") == "0":
         return False
-    if os.environ.get("NO_COLOR"):
+    if "NO_COLOR" in os.environ:
         return False
-    if os.environ.get("FORCE_COLOR"):
+    if "FORCE_COLOR" in os.environ:
         return True
     return (
         hasattr(file, "isatty") and file.isatty() and os.environ.get("TERM") != "dumb"
     )
 
 
-@final
 class TerminalWriter:
     _esctable = dict(
         black=30,
@@ -75,7 +60,7 @@ class TerminalWriter:
         invert=7,
     )
 
-    def __init__(self, file: TextIO | None = None) -> None:
+    def __init__(self, file: Optional[TextIO] = None) -> None:
         if file is None:
             file = sys.stdout
         if hasattr(file, "isatty") and file.isatty() and sys.platform == "win32":
@@ -89,7 +74,7 @@ class TerminalWriter:
         self._file = file
         self.hasmarkup = should_do_markup(file)
         self._current_line = ""
-        self._terminal_width: int | None = None
+        self._terminal_width = None  # type: Optional[int]
         self.code_highlight = True
 
     @property
@@ -110,29 +95,29 @@ class TerminalWriter:
     def markup(self, text: str, **markup: bool) -> str:
         for name in markup:
             if name not in self._esctable:
-                raise ValueError(f"unknown markup: {name!r}")
+                raise ValueError("unknown markup: {!r}".format(name))
         if self.hasmarkup:
             esc = [self._esctable[name] for name, on in markup.items() if on]
             if esc:
-                text = "".join(f"\x1b[{cod}m" for cod in esc) + text + "\x1b[0m"
+                text = "".join("\x1b[%sm" % cod for cod in esc) + text + "\x1b[0m"
         return text
 
     def sep(
         self,
         sepchar: str,
-        title: str | None = None,
-        fullwidth: int | None = None,
-        **markup: bool,
+        title: Optional[str] = None,
+        fullwidth: Optional[int] = None,
+        **markup: bool
     ) -> None:
         if fullwidth is None:
             fullwidth = self.fullwidth
-        # The goal is to have the line be as long as possible
-        # under the condition that len(line) <= fullwidth.
+        # the goal is to have the line be as long as possible
+        # under the condition that len(line) <= fullwidth
         if sys.platform == "win32":
-            # If we print in the last column on windows we are on a
+            # if we print in the last column on windows we are on a
             # new line but there is no way to verify/neutralize this
-            # (we may not know the exact line width).
-            # So let's be defensive to avoid empty lines in the output.
+            # (we may not know the exact line width)
+            # so let's be defensive to avoid empty lines in the output
             fullwidth -= 1
         if title is not None:
             # we want 2 + 2*len(fill) + len(title) <= fullwidth
@@ -141,14 +126,14 @@ class TerminalWriter:
             #         N <= (fullwidth - len(title) - 2) // (2*len(sepchar))
             N = max((fullwidth - len(title) - 2) // (2 * len(sepchar)), 1)
             fill = sepchar * N
-            line = f"{fill} {title} {fill}"
+            line = "{} {} {}".format(fill, title, fill)
         else:
             # we want len(sepchar)*N <= fullwidth
             # i.e.    N <= fullwidth // len(sepchar)
             line = sepchar * (fullwidth // len(sepchar))
-        # In some situations there is room for an extra sepchar at the right,
+        # in some situations there is room for an extra sepchar at the right,
         # in particular if we consider that with a sepchar like "_ " the
-        # trailing space is not important at the end of the line.
+        # trailing space is not important at the end of the line
         if len(line) + len(sepchar.rstrip()) <= fullwidth:
             line += sepchar.rstrip()
 
@@ -164,23 +149,20 @@ class TerminalWriter:
 
             msg = self.markup(msg, **markup)
 
-            self.write_raw(msg, flush=flush)
+            try:
+                self._file.write(msg)
+            except UnicodeEncodeError:
+                # Some environments don't support printing general Unicode
+                # strings, due to misconfiguration or otherwise; in that case,
+                # print the string escaped to ASCII.
+                # When the Unicode situation improves we should consider
+                # letting the error propagate instead of masking it (see #7475
+                # for one brief attempt).
+                msg = msg.encode("unicode-escape").decode("ascii")
+                self._file.write(msg)
 
-    def write_raw(self, msg: str, *, flush: bool = False) -> None:
-        try:
-            self._file.write(msg)
-        except UnicodeEncodeError:
-            # Some environments don't support printing general Unicode
-            # strings, due to misconfiguration or otherwise; in that case,
-            # print the string escaped to ASCII.
-            # When the Unicode situation improves we should consider
-            # letting the error propagate instead of masking it (see #7475
-            # for one brief attempt).
-            msg = msg.encode("unicode-escape").decode("ascii")
-            self._file.write(msg)
-
-        if flush:
-            self.flush()
+            if flush:
+                self.flush()
 
     def line(self, s: str = "", **markup: bool) -> None:
         self.write(s, **markup)
@@ -198,72 +180,29 @@ class TerminalWriter:
         """
         if indents and len(indents) != len(lines):
             raise ValueError(
-                f"indents size ({len(indents)}) should have same size as lines ({len(lines)})"
+                "indents size ({}) should have same size as lines ({})".format(
+                    len(indents), len(lines)
+                )
             )
         if not indents:
             indents = [""] * len(lines)
         source = "\n".join(lines)
         new_lines = self._highlight(source).splitlines()
-        # Would be better to strict=True but that fails some CI jobs.
-        for indent, new_line in zip(indents, new_lines, strict=False):
+        for indent, new_line in zip(indents, new_lines):
             self.line(indent + new_line)
 
-    def _get_pygments_lexer(self, lexer: Literal["python", "diff"]) -> Lexer:
-        if lexer == "python":
-            return PythonLexer()
-        elif lexer == "diff":
-            return DiffLexer()
-        else:
-            assert_never(lexer)
-
-    def _get_pygments_formatter(self) -> Formatter:
-        from _pytest.config.exceptions import UsageError
-
-        theme = os.getenv("PYTEST_THEME")
-        theme_mode = os.getenv("PYTEST_THEME_MODE", "dark")
-
-        try:
-            if theme is None:
-                # The 16-color formatter maps tokens to the terminal's own
-                # palette; it has no notion of pygments styles.
-                return TerminalFormatter(bg=theme_mode)
-            # Pygments styles are RGB based, only the 256-color and true-color
-            # formatters render them (TerminalFormatter ignores ``style``).
-            if os.getenv("COLORTERM", "") in ("truecolor", "24bit"):
-                return TerminalTrueColorFormatter(style=theme)
-            return Terminal256Formatter(style=theme)
-        except pygments.util.ClassNotFound as e:
-            raise UsageError(
-                f"PYTEST_THEME environment variable has an invalid value: '{theme}'. "
-                "Hint: See available pygments styles with `pygmentize -L styles`."
-            ) from e
-        except pygments.util.OptionError as e:
-            raise UsageError(
-                f"PYTEST_THEME_MODE environment variable has an invalid value: '{theme_mode}'. "
-                "The allowed values are 'dark' (default) and 'light'."
-            ) from e
-
-    def _highlight(
-        self, source: str, lexer: Literal["diff", "python"] = "python"
-    ) -> str:
-        """Highlight the given source if we have markup support."""
-        if not source or not self.hasmarkup or not self.code_highlight:
+    def _highlight(self, source: str) -> str:
+        """Highlight the given source code if we have markup support."""
+        if not self.hasmarkup or not self.code_highlight:
             return source
-
-        pygments_lexer = self._get_pygments_lexer(lexer)
-        pygments_formatter = self._get_pygments_formatter()
-
-        highlighted: str = pygments.highlight(
-            source, pygments_lexer, pygments_formatter
-        )
-        # pygments terminal formatter may add a newline when there wasn't one.
-        # We don't want this, remove.
-        if highlighted[-1] == "\n" and source[-1] != "\n":
-            highlighted = highlighted[:-1]
-
-        # Some lexers will not set the initial color explicitly
-        # which may lead to the previous color being propagated to the
-        # start of the expression, so reset first.
-        highlighted = "\x1b[0m" + highlighted
-
-        return highlighted
+        try:
+            from pygments.formatters.terminal import TerminalFormatter
+            from pygments.lexers.python import PythonLexer
+            from pygments import highlight
+        except ImportError:
+            return source
+        else:
+            highlighted = highlight(
+                source, PythonLexer(), TerminalFormatter(bg="dark")
+            )  # type: str
+            return highlighted

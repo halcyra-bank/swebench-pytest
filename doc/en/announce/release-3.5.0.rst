@@ -3,7 +3,7 @@ pytest-3.5.0
 
 The pytest team is proud to announce the 3.5.0 release!
 
-pytest is a mature Python testing tool with more than 1600 tests
+pytest is a mature Python testing tool with more than a 1600 tests
 against itself, passing on many different interpreters and platforms.
 
 This release contains a number of bugs fixes and improvements, so users are encouraged
@@ -26,7 +26,7 @@ Thanks to all who contributed to this release, among them:
 * Bruno Oliveira
 * Carlos Jenkins
 * Daniel Hahler
-* Freya Bruhin
+* Florian Bruhin
 * Jason R. Coombs
 * Jeffrey Rackauckas
 * Jordan Speicher

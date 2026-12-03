@@ -1,7 +1,15 @@
-.. _get-started:
-
-Get Started
+Installation and Getting Started
 ===================================
+
+**Pythons**: Python 3.5, 3.6, 3.7, 3.8, 3.9, PyPy3
+
+**Platforms**: Linux and Windows
+
+**PyPI package name**: `pytest <https://pypi.org/project/pytest/>`_
+
+**Documentation as PDF**: `download latest <https://media.readthedocs.org/pdf/pytest/latest/pytest.pdf>`_
+
+``pytest`` is a framework that makes building simple and scalable tests easy. Tests are expressive and readable—no boilerplate code required. Get started in minutes with a small unit test or complex functional test for your application or library.
 
 .. _`getstarted`:
 .. _`installation`:
@@ -9,64 +17,25 @@ Get Started
 Install ``pytest``
 ----------------------------------------
 
-Install ``pytest`` into a virtual environment, not into the Python installation
-of your operating system (see :ref:`install-package-with-pip`).
+1. Run the following command in your command line:
 
-1. Create a virtual environment and install ``pytest`` into it,
-   using the tool of your choice:
+.. code-block:: bash
 
-.. tab:: venv + pip
-
-    :mod:`venv` and :doc:`pip <pip:index>` ship with Python.
-    Some Linux distributions package them separately
-    (for example ``python3-venv`` on Debian and Ubuntu).
-
-    .. code-block:: bash
-
-        python3 -m venv .venv
-        source .venv/bin/activate   # on Windows: .venv\Scripts\activate
-        pip install -U pytest
-
-.. tab:: uv
-
-    `uv <https://docs.astral.sh/uv/>`__ creates and manages the virtual
-    environment of your project for you.
-    In a directory with a ``pyproject.toml`` (``uv init`` creates one):
-
-    .. code-block:: bash
-
-        uv add --dev pytest
-
-    Prefix the ``pytest`` commands on this page with ``uv run``,
-    for example ``uv run pytest``, to run them inside the project environment.
-
-.. tab:: virtualenv
-
-    :doc:`virtualenv <virtualenv:index>` is a faster, more configurable
-    alternative to :mod:`venv`:
-
-    .. code-block:: bash
-
-        virtualenv .venv
-        source .venv/bin/activate   # on Windows: .venv\Scripts\activate
-        pip install -U pytest
+    pip install -U pytest
 
 2. Check that you installed the correct version:
 
 .. code-block:: bash
 
     $ pytest --version
-    pytest 9.2.0
-
-See :ref:`install-package-with-pip` for how to install the project you are
-testing into the same environment.
+    pytest 6.0.0
 
 .. _`simpletest`:
 
 Create your first test
 ----------------------------------------------------------
 
-Create a new file called ``test_sample.py``, containing a function, and a test:
+Create a simple test function with just four lines of code:
 
 .. code-block:: python
 
@@ -78,14 +47,15 @@ Create a new file called ``test_sample.py``, containing a function, and a test:
     def test_answer():
         assert func(3) == 5
 
-Run the test:
+That’s it. You can now execute the test function:
 
 .. code-block:: pytest
 
     $ pytest
     =========================== test session starts ============================
-    platform linux -- Python 3.x.y, pytest-9.x.y, pluggy-1.x.y
-    rootdir: /home/sweet/project
+    platform linux -- Python 3.x.y, pytest-6.x.y, py-1.x.y, pluggy-0.x.y
+    cachedir: $PYTHON_PREFIX/.pytest_cache
+    rootdir: $REGENDOC_TMPDIR
     collected 1 item
 
     test_sample.py F                                                     [100%]
@@ -107,12 +77,12 @@ The ``[100%]`` refers to the overall progress of running all test cases. After i
 
 .. note::
 
-    You can use the ``assert`` statement to verify test expectations. pytest’s :ref:`Advanced assertion introspection <python:assert>` will intelligently report intermediate values of the assert expression so you can avoid the many names :ref:`of JUnit legacy methods <testcase-objects>`.
+    You can use the ``assert`` statement to verify test expectations. pytest’s `Advanced assertion introspection <http://docs.python.org/reference/simple_stmts.html#the-assert-statement>`_ will intelligently report intermediate values of the assert expression so you can avoid the many names `of JUnit legacy methods <http://docs.python.org/library/unittest.html#test-cases>`_.
 
 Run multiple tests
 ----------------------------------------------------------
 
-``pytest`` will run all files of the form ``test_*.py`` or ``*_test.py`` in the current directory and its subdirectories. More generally, it follows :ref:`standard test discovery rules <test discovery>`.
+``pytest`` will run all files of the form test_*.py or \*_test.py in the current directory and its subdirectories. More generally, it follows :ref:`standard test discovery rules <test discovery>`.
 
 
 Assert that a certain exception is raised
@@ -146,8 +116,6 @@ Execute the test function with “quiet” reporting mode:
 
     The ``-q/--quiet`` flag keeps the output brief in this and following examples.
 
-See :ref:`assertraises` for specifying more details about the expected exception.
-
 Group multiple tests in a class
 --------------------------------------------------------------
 
@@ -176,7 +144,7 @@ Once you develop multiple tests, you may want to group them into a class. pytest
     ================================= FAILURES =================================
     ____________________________ TestClass.test_two ____________________________
 
-    self = <test_class.TestClass object at 0xdeadbeef0001>
+    self = <test_class.TestClass object at 0xdeadbeef>
 
         def test_two(self):
             x = "hello"
@@ -207,93 +175,77 @@ This is outlined below:
 
     # content of test_class_demo.py
     class TestClassDemoInstance:
-        value = 0
-
         def test_one(self):
-            self.value = 1
-            assert self.value == 1
+            assert 0
 
         def test_two(self):
-            assert self.value == 1
+            assert 0
 
 
 .. code-block:: pytest
 
     $ pytest -k TestClassDemoInstance -q
-    .F                                                                   [100%]
+    FF                                                                   [100%]
     ================================= FAILURES =================================
+    ______________________ TestClassDemoInstance.test_one ______________________
+
+    self = <test_class_demo.TestClassDemoInstance object at 0xdeadbeef>
+
+        def test_one(self):
+    >       assert 0
+    E       assert 0
+
+    test_class_demo.py:3: AssertionError
     ______________________ TestClassDemoInstance.test_two ______________________
 
-    self = <test_class_demo.TestClassDemoInstance object at 0xdeadbeef0002>
+    self = <test_class_demo.TestClassDemoInstance object at 0xdeadbeef>
 
         def test_two(self):
-    >       assert self.value == 1
-    E       assert 0 == 1
-    E        +  where 0 = <test_class_demo.TestClassDemoInstance object at 0xdeadbeef0002>.value
+    >       assert 0
+    E       assert 0
 
-    test_class_demo.py:9: AssertionError
+    test_class_demo.py:6: AssertionError
     ========================= short test summary info ==========================
-    FAILED test_class_demo.py::TestClassDemoInstance::test_two - assert 0 == 1
-    1 failed, 1 passed in 0.12s
-
-Note that attributes added at class level are *class attributes*, so they will be shared between tests.
-
-Compare floating-point values with pytest.approx
---------------------------------------------------------------
-
-``pytest`` also provides a number of utilities to make writing tests easier.
-For example, you can use :func:`pytest.approx` to compare floating-point
-values that may have small rounding errors:
-
-.. code-block:: python
-
-    # content of test_approx.py
-    import pytest
-
-
-    def test_sum():
-        assert (0.1 + 0.2) == pytest.approx(0.3)
-
-This avoids the need for manual tolerance checks or using
-``math.isclose`` and works with scalars, lists, and NumPy arrays.
-
+    FAILED test_class_demo.py::TestClassDemoInstance::test_one - assert 0
+    FAILED test_class_demo.py::TestClassDemoInstance::test_two - assert 0
+    2 failed in 0.12s
 
 Request a unique temporary directory for functional tests
 --------------------------------------------------------------
 
-``pytest`` provides :std:doc:`Builtin fixtures/function arguments <builtin>` to request arbitrary resources, like a unique temporary directory:
+``pytest`` provides `Builtin fixtures/function arguments <https://docs.pytest.org/en/stable/builtin.html>`_ to request arbitrary resources, like a unique temporary directory:
 
 .. code-block:: python
 
-    # content of test_tmp_path.py
-    def test_needsfiles(tmp_path):
-        print(tmp_path)
+    # content of test_tmpdir.py
+    def test_needsfiles(tmpdir):
+        print(tmpdir)
         assert 0
 
-List the name ``tmp_path`` in the test function signature and ``pytest`` will lookup and call a fixture factory to create the resource before performing the test function call. Before the test runs, ``pytest`` creates a unique-per-test-invocation temporary directory:
+List the name ``tmpdir`` in the test function signature and ``pytest`` will lookup and call a fixture factory to create the resource before performing the test function call. Before the test runs, ``pytest`` creates a unique-per-test-invocation temporary directory:
 
 .. code-block:: pytest
 
-    $ pytest -q test_tmp_path.py
+    $ pytest -q test_tmpdir.py
     F                                                                    [100%]
     ================================= FAILURES =================================
     _____________________________ test_needsfiles ______________________________
 
-    tmp_path = PosixPath('PYTEST_TMPDIR/test_needsfiles0')
+    tmpdir = local('PYTEST_TMPDIR/test_needsfiles0')
 
-        def test_needsfiles(tmp_path):
-            print(tmp_path)
+        def test_needsfiles(tmpdir):
+            print(tmpdir)
     >       assert 0
     E       assert 0
 
-    test_tmp_path.py:3: AssertionError
+    test_tmpdir.py:3: AssertionError
     --------------------------- Captured stdout call ---------------------------
     PYTEST_TMPDIR/test_needsfiles0
     ========================= short test summary info ==========================
-    FAILED test_tmp_path.py::test_needsfiles - assert 0
+    FAILED test_tmpdir.py::test_needsfiles - assert 0
     1 failed in 0.12s
 
-More info on temporary directory handling is available at :ref:`Temporary directories and files <tmp_path handling>`.
+More info on tmpdir handling is available at :ref:`Temporary directories and files <tmpdir handling>`.
 
 Find out what kind of builtin :ref:`pytest fixtures <fixtures>` exist with the command:
 
@@ -301,15 +253,15 @@ Find out what kind of builtin :ref:`pytest fixtures <fixtures>` exist with the c
 
     pytest --fixtures   # shows builtin and custom fixtures
 
-Note that this command omits fixtures with leading ``_`` unless the :option:`-v` option is added.
+Note that this command omits fixtures with leading ``_`` unless the ``-v`` option is added.
 
 Continue reading
 -------------------------------------
 
 Check out additional pytest resources to help you customize tests for your unique workflow:
 
-* ":ref:`usage`" for command line invocation examples
-* ":ref:`existingtestsuite`" for working with preexisting tests
+* ":ref:`cmdline`" for command line invocation examples
+* ":ref:`existingtestsuite`" for working with pre-existing tests
 * ":ref:`mark`" for information on the ``pytest.mark`` mechanism
 * ":ref:`fixtures`" for providing a functional baseline to your tests
 * ":ref:`plugins`" for managing and writing plugins

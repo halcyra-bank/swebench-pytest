@@ -1,23 +1,23 @@
-# mypy: allow-untyped-defs
-from __future__ import annotations
-
-from collections.abc import Generator
 import os
-from pathlib import Path
 import re
 import sys
 import textwrap
-from types import MappingProxyType
-from typing import Literal
-import warnings
+from typing import Dict
+from typing import Generator
 
-from _pytest.monkeypatch import MonkeyPatch
-from _pytest.pytester import Pytester
+import py
+
 import pytest
+from _pytest.compat import TYPE_CHECKING
+from _pytest.monkeypatch import MonkeyPatch
+from _pytest.pytester import Testdir
+
+if TYPE_CHECKING:
+    from typing import Type
 
 
 @pytest.fixture
-def mp() -> Generator[MonkeyPatch]:
+def mp() -> Generator[MonkeyPatch, None, None]:
     cwd = os.getcwd()
     sys_path = list(sys.path)
     yield MonkeyPatch()
@@ -30,8 +30,7 @@ def test_setattr() -> None:
         x = 1
 
     monkeypatch = MonkeyPatch()
-    with pytest.raises(AttributeError):
-        monkeypatch.setattr(A, "notexists", 2)
+    pytest.raises(AttributeError, monkeypatch.setattr, A, "notexists", 2)
     monkeypatch.setattr(A, "y", 2, raising=False)
     assert A.y == 2  # type: ignore
     monkeypatch.undo()
@@ -55,24 +54,21 @@ def test_setattr() -> None:
 
 class TestSetattrWithImportPath:
     def test_string_expression(self, monkeypatch: MonkeyPatch) -> None:
-        with monkeypatch.context() as mp:
-            mp.setattr("os.path.abspath", lambda x: "hello2")
-            assert os.path.abspath("123") == "hello2"
+        monkeypatch.setattr("os.path.abspath", lambda x: "hello2")
+        assert os.path.abspath("123") == "hello2"
 
     def test_string_expression_class(self, monkeypatch: MonkeyPatch) -> None:
-        with monkeypatch.context() as mp:
-            mp.setattr("_pytest.config.Config", 42)
-            import _pytest
+        monkeypatch.setattr("_pytest.config.Config", 42)
+        import _pytest
 
-            assert _pytest.config.Config == 42  # type: ignore
+        assert _pytest.config.Config == 42  # type: ignore
 
     def test_unicode_string(self, monkeypatch: MonkeyPatch) -> None:
-        with monkeypatch.context() as mp:
-            mp.setattr("_pytest.config.Config", 42)
-            import _pytest
+        monkeypatch.setattr("_pytest.config.Config", 42)
+        import _pytest
 
-            assert _pytest.config.Config == 42  # type: ignore
-            mp.delattr("_pytest.config.Config")
+        assert _pytest.config.Config == 42  # type: ignore
+        monkeypatch.delattr("_pytest.config.Config")
 
     def test_wrong_target(self, monkeypatch: MonkeyPatch) -> None:
         with pytest.raises(TypeError):
@@ -88,32 +84,14 @@ class TestSetattrWithImportPath:
 
     def test_unknown_attr_non_raising(self, monkeypatch: MonkeyPatch) -> None:
         # https://github.com/pytest-dev/pytest/issues/746
-        with monkeypatch.context() as mp:
-            mp.setattr("os.path.qweqwe", 42, raising=False)
-            assert os.path.qweqwe == 42  # type: ignore
-
-    def test_setattr_failure_does_not_corrupt_undo(
-        self, monkeypatch: MonkeyPatch
-    ) -> None:
-        """If setattr() raises (e.g. target doesn't support attribute
-        setting), the undo stack should not contain a stale entry that
-        crashes during teardown (#14161)."""
-
-        class Immutable:
-            __slots__ = ()
-
-        target = Immutable()
-        with pytest.raises(AttributeError):
-            monkeypatch.setattr(target, "x", 42, raising=False)
-        # undo() must not raise — no entry should be on the undo stack.
-        monkeypatch.undo()
+        monkeypatch.setattr("os.path.qweqwe", 42, raising=False)
+        assert os.path.qweqwe == 42  # type: ignore
 
     def test_delattr(self, monkeypatch: MonkeyPatch) -> None:
-        with monkeypatch.context() as mp:
-            mp.delattr("os.path.abspath")
-            assert not hasattr(os.path, "abspath")
-            mp.undo()
-            assert os.path.abspath  # type:ignore[truthy-function]
+        monkeypatch.delattr("os.path.abspath")
+        assert not hasattr(os.path, "abspath")
+        monkeypatch.undo()
+        assert os.path.abspath
 
 
 def test_delattr() -> None:
@@ -128,8 +106,7 @@ def test_delattr() -> None:
 
     monkeypatch = MonkeyPatch()
     monkeypatch.delattr(A, "x")
-    with pytest.raises(AttributeError):
-        monkeypatch.delattr(A, "y")
+    pytest.raises(AttributeError, monkeypatch.delattr, A, "y")
     monkeypatch.delattr(A, "y", raising=False)
     monkeypatch.setattr(A, "x", 5, raising=False)
     assert A.x == 5
@@ -156,7 +133,7 @@ def test_setitem() -> None:
 
 
 def test_setitem_deleted_meanwhile() -> None:
-    d: dict[str, object] = {}
+    d = {}  # type: Dict[str, object]
     monkeypatch = MonkeyPatch()
     monkeypatch.setitem(d, "x", 2)
     del d["x"]
@@ -181,13 +158,12 @@ def test_setenv_deleted_meanwhile(before: bool) -> None:
 
 
 def test_delitem() -> None:
-    d: dict[str, object] = {"x": 1}
+    d = {"x": 1}  # type: Dict[str, object]
     monkeypatch = MonkeyPatch()
     monkeypatch.delitem(d, "x")
     assert "x" not in d
     monkeypatch.delitem(d, "y", raising=False)
-    with pytest.raises(KeyError):
-        monkeypatch.delitem(d, "y")
+    pytest.raises(KeyError, monkeypatch.delitem, d, "y")
     assert not d
     monkeypatch.setitem(d, "y", 1700)
     assert d["y"] == 1700
@@ -196,57 +172,6 @@ def test_delitem() -> None:
     assert d["x"] == 1500
     monkeypatch.undo()
     assert d == {"hello": "world", "x": 1}
-
-
-def test_failed_delattr(monkeypatch: MonkeyPatch) -> None:
-    """If delattr() raises, no stale undo entry should be recorded (#14909)."""
-
-    class A:
-        __slots__ = ()
-        x = 1
-
-    a = A()
-    with pytest.raises(AttributeError):
-        monkeypatch.delattr(a, "x")
-    assert a.x == 1
-    # undo() must not raise — no entry should be on the undo stack.
-    monkeypatch.undo()
-
-
-def test_failed_setitem(monkeypatch: MonkeyPatch) -> None:
-    """If setitem() raises, no stale undo entry should be recorded (#14909)."""
-    mapping = MappingProxyType({"x": 1})
-    with pytest.raises(TypeError):
-        monkeypatch.setitem(mapping, "x", 2)
-    assert mapping["x"] == 1
-    # undo() must not raise — no entry should be on the undo stack.
-    monkeypatch.undo()
-
-
-def test_failed_delitem(monkeypatch: MonkeyPatch) -> None:
-    """If delitem() raises, no stale undo entry should be recorded (#14909)."""
-    mapping = MappingProxyType({"x": 1})
-    with pytest.raises(TypeError):
-        monkeypatch.delitem(mapping, "x")
-    assert mapping["x"] == 1
-    # undo() must not raise — no entry should be on the undo stack.
-    monkeypatch.undo()
-
-
-def test_setitem_delitem_oldval_captured_before_mutation(
-    monkeypatch: MonkeyPatch,
-) -> None:
-    """For setitem/delitem the old value must be captured *before* the
-    mutation so undo() restores the correct value (#14909). This case
-    exercises both the capture-before line and the append-after line in
-    the success path (no exception), so codecov patch coverage for the
-    new lines stays 100% even when the surrounding pytest suite changes.
-    """
-    inner: dict[str, int] = {"x": 1, "y": 2}
-    monkeypatch.setitem(inner, "x", 99)
-    monkeypatch.delitem(inner, "y")
-    monkeypatch.undo()
-    assert inner == {"x": 1, "y": 2}
 
 
 def test_setenv() -> None:
@@ -264,8 +189,7 @@ def test_delenv() -> None:
     name = "xyz1234"
     assert name not in os.environ
     monkeypatch = MonkeyPatch()
-    with pytest.raises(KeyError):
-        monkeypatch.delenv(name, raising=True)
+    pytest.raises(KeyError, monkeypatch.delenv, name, raising=True)
     monkeypatch.delenv(name, raising=False)
     monkeypatch.undo()
     os.environ[name] = "1"
@@ -312,56 +236,8 @@ def test_setenv_prepend() -> None:
     assert "XYZ123" not in os.environ
 
 
-def test_setenv_prepend_empty_existing_warns() -> None:
-    import os
-
-    monkeypatch = MonkeyPatch()
-    monkeypatch.setenv("XYZ123", "")
-    with pytest.warns(pytest.PytestWarning, match="XYZ123 is set but empty"):
-        monkeypatch.setenv("XYZ123", "2", prepend="-")
-    assert os.environ["XYZ123"] == "2-"
-    monkeypatch.undo()
-    assert "XYZ123" not in os.environ
-
-
-@pytest.mark.parametrize(("empty", "expected"), [("keep", "2-"), ("skip", "2")])
-def test_setenv_prepend_empty_existing_explicit(
-    empty: Literal["keep", "skip"], expected: str
-) -> None:
-    import os
-
-    monkeypatch = MonkeyPatch()
-    monkeypatch.setenv("XYZ123", "")
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        monkeypatch.setenv("XYZ123", "2", prepend="-", empty=empty)
-    assert os.environ["XYZ123"] == expected
-    monkeypatch.undo()
-    assert "XYZ123" not in os.environ
-
-
-@pytest.mark.parametrize("empty", [None, "keep", "skip"])
-def test_setenv_prepend_unset(empty: Literal["keep", "skip"] | None) -> None:
-    import os
-
-    monkeypatch = MonkeyPatch()
-    monkeypatch.delenv("XYZ123", raising=False)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        monkeypatch.setenv("XYZ123", "2", prepend="-", empty=empty)
-    assert os.environ["XYZ123"] == "2"
-    monkeypatch.undo()
-    assert "XYZ123" not in os.environ
-
-
-def test_setenv_invalid_empty() -> None:
-    monkeypatch = MonkeyPatch()
-    with pytest.raises(ValueError, match="empty must be"):
-        monkeypatch.setenv("XYZ123", "2", prepend="-", empty="drop")  # type: ignore[arg-type]
-
-
-def test_monkeypatch_plugin(pytester: Pytester) -> None:
-    reprec = pytester.inline_runsource(
+def test_monkeypatch_plugin(testdir: Testdir) -> None:
+    reprec = testdir.inline_runsource(
         """
         def test_method(monkeypatch):
             assert monkeypatch.__class__.__name__ == "MonkeyPatch"
@@ -395,33 +271,33 @@ def test_syspath_prepend_double_undo(mp: MonkeyPatch) -> None:
         sys.path[:] = old_syspath
 
 
-def test_chdir_with_path_local(mp: MonkeyPatch, tmp_path: Path) -> None:
-    mp.chdir(tmp_path)
-    assert os.getcwd() == str(tmp_path)
+def test_chdir_with_path_local(mp: MonkeyPatch, tmpdir: py.path.local) -> None:
+    mp.chdir(tmpdir)
+    assert os.getcwd() == tmpdir.strpath
 
 
-def test_chdir_with_str(mp: MonkeyPatch, tmp_path: Path) -> None:
-    mp.chdir(str(tmp_path))
-    assert os.getcwd() == str(tmp_path)
+def test_chdir_with_str(mp: MonkeyPatch, tmpdir: py.path.local) -> None:
+    mp.chdir(tmpdir.strpath)
+    assert os.getcwd() == tmpdir.strpath
 
 
-def test_chdir_undo(mp: MonkeyPatch, tmp_path: Path) -> None:
+def test_chdir_undo(mp: MonkeyPatch, tmpdir: py.path.local) -> None:
     cwd = os.getcwd()
-    mp.chdir(tmp_path)
+    mp.chdir(tmpdir)
     mp.undo()
     assert os.getcwd() == cwd
 
 
-def test_chdir_double_undo(mp: MonkeyPatch, tmp_path: Path) -> None:
-    mp.chdir(str(tmp_path))
+def test_chdir_double_undo(mp: MonkeyPatch, tmpdir: py.path.local) -> None:
+    mp.chdir(tmpdir.strpath)
     mp.undo()
-    os.chdir(tmp_path)
+    tmpdir.chdir()
     mp.undo()
-    assert os.getcwd() == str(tmp_path)
+    assert os.getcwd() == tmpdir.strpath
 
 
-def test_issue185_time_breaks(pytester: Pytester) -> None:
-    pytester.makepyfile(
+def test_issue185_time_breaks(testdir: Testdir) -> None:
+    testdir.makepyfile(
         """
         import time
         def test_m(monkeypatch):
@@ -430,7 +306,7 @@ def test_issue185_time_breaks(pytester: Pytester) -> None:
             monkeypatch.setattr(time, "time", f)
     """
     )
-    result = pytester.runpytest()
+    result = testdir.runpytest()
     result.stdout.fnmatch_lines(
         """
         *1 passed*
@@ -438,28 +314,26 @@ def test_issue185_time_breaks(pytester: Pytester) -> None:
     )
 
 
-def test_importerror(pytester: Pytester) -> None:
-    p = pytester.mkpydir("package")
-    p.joinpath("a.py").write_text(
+def test_importerror(testdir: Testdir) -> None:
+    p = testdir.mkpydir("package")
+    p.join("a.py").write(
         textwrap.dedent(
             """\
         import doesnotexist
 
         x = 1
     """
-        ),
-        encoding="utf-8",
+        )
     )
-    pytester.path.joinpath("test_importerror.py").write_text(
+    testdir.tmpdir.join("test_importerror.py").write(
         textwrap.dedent(
             """\
         def test_importerror(monkeypatch):
             monkeypatch.setattr('package.a.x', 2)
     """
-        ),
-        encoding="utf-8",
+        )
     )
-    result = pytester.runpytest()
+    result = testdir.runpytest()
     result.stdout.fnmatch_lines(
         """
         *import error in package.a: No module named 'doesnotexist'*
@@ -478,17 +352,15 @@ class SampleInherit(Sample):
 
 
 @pytest.mark.parametrize(
-    "Sample",
-    [Sample, SampleInherit],
-    ids=["new", "new-inherit"],
+    "Sample", [Sample, SampleInherit], ids=["new", "new-inherit"],
 )
-def test_issue156_undo_staticmethod(Sample: type[Sample]) -> None:
+def test_issue156_undo_staticmethod(Sample: "Type[Sample]") -> None:
     monkeypatch = MonkeyPatch()
 
     monkeypatch.setattr(Sample, "hello", None)
     assert Sample.hello is None
 
-    monkeypatch.undo()  # type: ignore[unreachable]
+    monkeypatch.undo()
     assert Sample.hello()
 
 
@@ -519,143 +391,6 @@ def test_undo_class_descriptors_delattr() -> None:
     assert original_world == SampleChild.world
 
 
-def test_undo_inherited_attribute_on_instance() -> None:
-    """Undo must not leave an inherited attribute behind in the instance dict.
-
-    See #10644.
-    """
-
-    class Parent:
-        x = 1
-
-    class Child(Parent):
-        pass
-
-    obj = Child()
-    monkeypatch = MonkeyPatch()
-
-    monkeypatch.setattr(obj, "x", 2)
-    assert obj.x == 2
-    assert vars(obj)["x"] == 2
-
-    monkeypatch.undo()
-    assert obj.x == 1
-    assert "x" not in vars(obj)
-
-
-def test_undo_inherited_non_data_descriptor_on_instance() -> None:
-    """Undo must not freeze a descriptor which resolves dynamically.
-
-    See #10644.
-    """
-
-    class Dynamic:
-        def __init__(self) -> None:
-            self.calls = 0
-
-        def __get__(self, instance: object, owner: type | None = None) -> int:
-            self.calls += 1
-            return self.calls
-
-    class Sample:
-        value = Dynamic()
-
-    obj = Sample()
-    first, second = obj.value, obj.value
-    assert first != second
-
-    monkeypatch = MonkeyPatch()
-    monkeypatch.setattr(obj, "value", -1)
-    assert obj.value == -1
-
-    monkeypatch.undo()
-    assert "value" not in vars(obj)
-    third, fourth = obj.value, obj.value
-    assert third != fourth
-
-
-def test_undo_inherited_method_on_instance() -> None:
-    """Patching a method on an instance must not leave a bound method behind."""
-
-    class Sample:
-        def hello(self) -> str:
-            return "hello"
-
-    obj = Sample()
-    monkeypatch = MonkeyPatch()
-
-    monkeypatch.setattr(obj, "hello", lambda: "patched")
-    assert obj.hello() == "patched"
-
-    monkeypatch.undo()
-    assert obj.hello() == "hello"
-    assert "hello" not in vars(obj)
-
-
-def test_undo_own_attribute_on_instance() -> None:
-    """An attribute owned by the instance is still restored to its old value."""
-
-    class Sample:
-        x = "class"
-
-        def __init__(self) -> None:
-            self.x = "instance"
-
-    obj = Sample()
-    monkeypatch = MonkeyPatch()
-
-    monkeypatch.setattr(obj, "x", "patched")
-    assert obj.x == "patched"
-
-    monkeypatch.undo()
-    assert vars(obj)["x"] == "instance"
-
-
-def test_undo_data_descriptor_on_instance() -> None:
-    """A data descriptor owns the attribute, so the old value is set back through it."""
-
-    class Sample:
-        def __init__(self) -> None:
-            self._x = 1
-
-        @property
-        def x(self) -> int:
-            return self._x
-
-        @x.setter
-        def x(self, value: int) -> None:
-            self._x = value
-
-    obj = Sample()
-    monkeypatch = MonkeyPatch()
-
-    monkeypatch.setattr(obj, "x", 2)
-    assert obj.x == 2
-
-    monkeypatch.undo()
-    assert obj.x == 1
-    assert "x" not in vars(obj)
-
-
-def test_undo_slot_attribute_on_instance() -> None:
-    """Slot descriptors are data descriptors, so undo restores the slot value."""
-
-    class Sample:
-        __slots__ = ("x",)
-
-        def __init__(self) -> None:
-            self.x = 1
-
-    obj = Sample()
-    monkeypatch = MonkeyPatch()
-
-    monkeypatch.setattr(obj, "x", 2)
-    assert obj.x == 2
-
-    monkeypatch.undo()
-    assert obj.x == 1
-
-
 def test_issue1338_name_resolving() -> None:
     pytest.importorskip("requests")
     monkeypatch = MonkeyPatch()
@@ -674,45 +409,22 @@ def test_context() -> None:
     with monkeypatch.context() as m:
         m.setattr(functools, "partial", 3)
         assert not inspect.isclass(functools.partial)
-    assert inspect.isclass(functools.partial)  # type: ignore[unreachable]
+    assert inspect.isclass(functools.partial)
 
 
-def test_context_classmethod() -> None:
-    class A:
-        x = 1
-
-    with MonkeyPatch.context() as m:
-        m.setattr(A, "x", 2)
-        assert A.x == 2
-    assert A.x == 1
-
-
-@pytest.mark.filterwarnings(
-    r"ignore:.*\bpkg_resources\b:DeprecationWarning",
-    r"ignore:.*\bpkg_resources\b:UserWarning",
-)
 def test_syspath_prepend_with_namespace_packages(
-    pytester: Pytester, monkeypatch: MonkeyPatch
+    testdir: Testdir, monkeypatch: MonkeyPatch
 ) -> None:
-    # Needs to be in sys.modules.
-    pytest.importorskip("pkg_resources")
-
     for dirname in "hello", "world":
-        d = pytester.mkdir(dirname)
-        ns = d.joinpath("ns_pkg")
-        ns.mkdir()
-        ns.joinpath("__init__.py").write_text(
-            "__import__('pkg_resources').declare_namespace(__name__)", encoding="utf-8"
+        d = testdir.mkdir(dirname)
+        ns = d.mkdir("ns_pkg")
+        ns.join("__init__.py").write(
+            "__import__('pkg_resources').declare_namespace(__name__)"
         )
-        lib = ns.joinpath(dirname)
-        lib.mkdir()
-        lib.joinpath("__init__.py").write_text(
-            f"def check(): return {dirname!r}", encoding="utf-8"
-        )
+        lib = ns.mkdir(dirname)
+        lib.join("__init__.py").write("def check(): return %r" % dirname)
 
-    # First call should not warn - namespace package not registered yet.
     monkeypatch.syspath_prepend("hello")
-    # This registers ns_pkg as a namespace package.
     import ns_pkg.hello
 
     assert ns_pkg.hello.check() == "hello"
@@ -721,19 +433,14 @@ def test_syspath_prepend_with_namespace_packages(
         import ns_pkg.world
 
     # Prepending should call fixup_namespace_packages.
-    # This call should warn - ns_pkg is now registered and "world" contains it
-    with pytest.warns(pytest.PytestRemovedIn10Warning, match="legacy namespace"):
-        monkeypatch.syspath_prepend("world")
+    monkeypatch.syspath_prepend("world")
     import ns_pkg.world
 
     assert ns_pkg.world.check() == "world"
 
     # Should invalidate caches via importlib.invalidate_caches.
-    # Should not warn for path without namespace packages.
-    modules_tmpdir = pytester.mkdir("modules_tmpdir")
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        monkeypatch.syspath_prepend(str(modules_tmpdir))
-
-    modules_tmpdir.joinpath("main_app.py").write_text("app = True", encoding="utf-8")
+    tmpdir = testdir.tmpdir
+    modules_tmpdir = tmpdir.mkdir("modules_tmpdir")
+    monkeypatch.syspath_prepend(str(modules_tmpdir))
+    modules_tmpdir.join("main_app.py").write("app = True")
     from main_app import app  # noqa: F401

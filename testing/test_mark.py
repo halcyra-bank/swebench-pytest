@@ -1,36 +1,24 @@
-# mypy: allow-untyped-defs
-from __future__ import annotations
-
-from collections.abc import Iterator
 import os
 import sys
-from typing import cast
 from unittest import mock
 
-from _pytest.config import Config
+import pytest
 from _pytest.config import ExitCode
-from _pytest.config import RegisteredMarker
-from _pytest.config import UsageError
-from _pytest.mark import _validate_marker_names
-from _pytest.mark import MarkGenerator
-from _pytest.mark.expression import Expression
-from _pytest.mark.structures import _EmptyParameterSetMark
-from _pytest.mark.structures import EMPTY_PARAMETERSET_OPTION
-from _pytest.nodeid import NodeId
+from _pytest.mark import EMPTY_PARAMETERSET_OPTION
+from _pytest.mark import MarkGenerator as Mark
 from _pytest.nodes import Collector
 from _pytest.nodes import Node
-from _pytest.pytester import Pytester
-import pytest
 
 
 class TestMark:
     @pytest.mark.parametrize("attr", ["mark", "param"])
-    def test_pytest_exists_in_namespace_all(self, attr: str) -> None:
-        module = sys.modules["pytest"]
-        assert attr in module.__all__
+    @pytest.mark.parametrize("modulename", ["py.test", "pytest"])
+    def test_pytest_exists_in_namespace_all(self, attr: str, modulename: str) -> None:
+        module = sys.modules[modulename]
+        assert attr in module.__all__  # type: ignore
 
     def test_pytest_mark_notcallable(self) -> None:
-        mark = MarkGenerator(_ispytest=True)
+        mark = Mark()
         with pytest.raises(TypeError):
             mark()  # type: ignore[operator]
 
@@ -43,22 +31,22 @@ class TestMark:
 
         assert pytest.mark.foo(some_function) is some_function
         marked_with_args = pytest.mark.foo.with_args(some_function)
-        assert marked_with_args is not some_function
+        assert marked_with_args is not some_function  # type: ignore[comparison-overlap]
 
         assert pytest.mark.foo(SomeClass) is SomeClass
         assert pytest.mark.foo.with_args(SomeClass) is not SomeClass  # type: ignore[comparison-overlap]
 
-    def test_pytest_mark_name_starts_with_underscore(self) -> None:
-        mark = MarkGenerator(_ispytest=True)
+    def test_pytest_mark_name_starts_with_underscore(self):
+        mark = Mark()
         with pytest.raises(AttributeError):
-            _ = mark._some_name
+            mark._some_name
 
 
-def test_marked_class_run_twice(pytester: Pytester) -> None:
+def test_marked_class_run_twice(testdir):
     """Test fails file is run twice that contains marked class.
     See issue#683.
     """
-    py_file = pytester.makepyfile(
+    py_file = testdir.makepyfile(
         """
     import pytest
     @pytest.mark.parametrize('abc', [1, 2, 3])
@@ -67,13 +55,13 @@ def test_marked_class_run_twice(pytester: Pytester) -> None:
             assert abc in [1, 2, 3]
     """
     )
-    file_name = os.path.basename(py_file)
-    rec = pytester.inline_run("--keep-duplicates", file_name, file_name)
+    file_name = os.path.basename(py_file.strpath)
+    rec = testdir.inline_run(file_name, file_name)
     rec.assertoutcome(passed=6)
 
 
-def test_ini_markers(pytester: Pytester) -> None:
-    pytester.makeini(
+def test_ini_markers(testdir):
+    testdir.makeini(
         """
         [pytest]
         markers =
@@ -81,7 +69,7 @@ def test_ini_markers(pytester: Pytester) -> None:
             a2: this is a smoke marker
     """
     )
-    pytester.makepyfile(
+    testdir.makepyfile(
         """
         def test_markers(pytestconfig):
             markers = pytestconfig.getini("markers")
@@ -91,12 +79,12 @@ def test_ini_markers(pytester: Pytester) -> None:
             assert markers[1].startswith("a2:")
     """
     )
-    rec = pytester.inline_run()
+    rec = testdir.inline_run()
     rec.assertoutcome(passed=1)
 
 
-def test_markers_option(pytester: Pytester) -> None:
-    pytester.makeini(
+def test_markers_option(testdir):
+    testdir.makeini(
         """
         [pytest]
         markers =
@@ -105,21 +93,21 @@ def test_markers_option(pytester: Pytester) -> None:
             nodescription
     """
     )
-    result = pytester.runpytest("--markers")
+    result = testdir.runpytest("--markers")
     result.stdout.fnmatch_lines(
         ["*a1*this is a webtest*", "*a1some*another marker", "*nodescription*"]
     )
 
 
-def test_ini_markers_whitespace(pytester: Pytester) -> None:
-    pytester.makeini(
+def test_ini_markers_whitespace(testdir):
+    testdir.makeini(
         """
         [pytest]
         markers =
             a1 : this is a whitespace marker
     """
     )
-    pytester.makepyfile(
+    testdir.makepyfile(
         """
         import pytest
 
@@ -128,33 +116,33 @@ def test_ini_markers_whitespace(pytester: Pytester) -> None:
             assert True
     """
     )
-    rec = pytester.inline_run("--strict-markers", "-m", "a1")
+    rec = testdir.inline_run("--strict-markers", "-m", "a1")
     rec.assertoutcome(passed=1)
 
 
-def test_marker_without_description(pytester: Pytester) -> None:
-    pytester.makefile(
+def test_marker_without_description(testdir):
+    testdir.makefile(
         ".cfg",
         setup="""
         [tool:pytest]
         markers=slow
     """,
     )
-    pytester.makeconftest(
+    testdir.makeconftest(
         """
         import pytest
         pytest.mark.xfail('FAIL')
     """
     )
-    ftdir = pytester.mkdir("ft1_dummy")
-    pytester.path.joinpath("conftest.py").replace(ftdir.joinpath("conftest.py"))
-    rec = pytester.runpytest("--strict-markers")
+    ftdir = testdir.mkdir("ft1_dummy")
+    testdir.tmpdir.join("conftest.py").move(ftdir.join("conftest.py"))
+    rec = testdir.runpytest("--strict-markers")
     rec.assert_outcomes()
 
 
-def test_markers_option_with_plugin_in_current_dir(pytester: Pytester) -> None:
-    pytester.makeconftest('pytest_plugins = "flip_flop"')
-    pytester.makepyfile(
+def test_markers_option_with_plugin_in_current_dir(testdir):
+    testdir.makeconftest('pytest_plugins = "flip_flop"')
+    testdir.makepyfile(
         flip_flop="""\
         def pytest_configure(config):
             config.addinivalue_line("markers", "flip:flop")
@@ -166,7 +154,7 @@ def test_markers_option_with_plugin_in_current_dir(pytester: Pytester) -> None:
                 return
             metafunc.parametrize("x", (10, 20))"""
     )
-    pytester.makepyfile(
+    testdir.makepyfile(
         """\
         import pytest
         @pytest.mark.flipper
@@ -174,12 +162,12 @@ def test_markers_option_with_plugin_in_current_dir(pytester: Pytester) -> None:
             assert x"""
     )
 
-    result = pytester.runpytest("--markers")
+    result = testdir.runpytest("--markers")
     result.stdout.fnmatch_lines(["*flip*flop*"])
 
 
-def test_mark_on_pseudo_function(pytester: Pytester) -> None:
-    pytester.makepyfile(
+def test_mark_on_pseudo_function(testdir):
+    testdir.makepyfile(
         """
         import pytest
 
@@ -188,22 +176,13 @@ def test_mark_on_pseudo_function(pytester: Pytester) -> None:
             pass
     """
     )
-    reprec = pytester.inline_run()
+    reprec = testdir.inline_run()
     reprec.assertoutcome(passed=1)
 
 
-@pytest.mark.parametrize(
-    "option",
-    [
-        "--strict-markers",
-        "--strict",
-        "strict_markers = true",
-        "strict = true",
-        "addopts = --strict-markers",
-    ],
-)
-def test_strict_prohibits_unregistered_markers(pytester: Pytester, option: str) -> None:
-    pytester.makepyfile(
+@pytest.mark.parametrize("option_name", ["--strict-markers", "--strict"])
+def test_strict_prohibits_unregistered_markers(testdir, option_name):
+    testdir.makepyfile(
         """
         import pytest
         @pytest.mark.unregisteredmark
@@ -211,128 +190,11 @@ def test_strict_prohibits_unregistered_markers(pytester: Pytester, option: str) 
             pass
     """
     )
-    if option.startswith("-"):
-        result = pytester.runpytest(option)
-    else:
-        pytester.makeini(
-            f"""
-            [pytest]
-            {option}
-            """
-        )
-        result = pytester.runpytest()
+    result = testdir.runpytest(option_name)
     assert result.ret != 0
     result.stdout.fnmatch_lines(
         ["'unregisteredmark' not found in `markers` configuration option"]
     )
-
-
-class TestValidateMarkerNames:
-    """Tests for _validate_marker_names (issue #2781)."""
-
-    class FakeConfig:
-        def __init__(
-            self,
-            markers: list[str],
-            strict_markers: bool | None = None,
-            strict: bool = False,
-        ) -> None:
-            self._ini: dict[str, list[str] | bool | None] = {
-                "markers": markers,
-                "strict_markers": strict_markers,
-                "strict": strict,
-            }
-
-        def getini(self, name: str) -> list[str] | bool | None:
-            return self._ini[name]
-
-        def _iter_registered_markers(self) -> Iterator[RegisteredMarker]:
-            yield from Config._iter_registered_markers(cast(Config, self))
-
-    def _make_config(
-        self,
-        strict_markers: bool | None = None,
-        strict: bool = False,
-    ) -> Config:
-        return cast(
-            Config,
-            self.FakeConfig(
-                markers=["registered: a registered marker"],
-                strict_markers=strict_markers,
-                strict=strict,
-            ),
-        )
-
-    def test_unknown_marker_with_strict_markers(self) -> None:
-        expr = Expression.compile("unknown_marker")
-
-        with pytest.raises(UsageError, match=r"Unknown marker.*unknown_marker"):
-            _validate_marker_names(expr, self._make_config(strict_markers=True))
-
-    def test_unknown_marker_with_strict(self) -> None:
-        expr = Expression.compile("unknown_marker")
-
-        with pytest.raises(UsageError, match=r"Unknown marker.*unknown_marker"):
-            _validate_marker_names(expr, self._make_config(strict=True))
-
-    def test_registered_marker_passes(self) -> None:
-        expr = Expression.compile("registered")
-
-        _validate_marker_names(expr, self._make_config(strict_markers=True))
-
-    def test_no_validation_without_strict(self) -> None:
-        expr = Expression.compile("any_marker")
-
-        _validate_marker_names(expr, self._make_config())
-
-
-@pytest.fixture
-def markexpr_pytester(pytester: Pytester) -> Pytester:
-    pytester.makeini(
-        """
-        [pytest]
-        markers =
-            registered: a registered marker
-        """
-    )
-    pytester.makepyfile(
-        """
-        import pytest
-
-        @pytest.mark.registered
-        def test_registered():
-            pass
-
-        def test_plain():
-            pass
-        """
-    )
-    return pytester
-
-
-@pytest.mark.parametrize("option", ["--strict-markers", "--strict"])
-def test_strict_prohibits_unregistered_markers_in_markexpr(
-    markexpr_pytester: Pytester, option: str
-) -> None:
-    result = markexpr_pytester.runpytest(option, "-m", "registered or unregisteredmark")
-    assert result.ret == ExitCode.USAGE_ERROR
-    result.stderr.fnmatch_lines(
-        ["*Unknown marker(s) in '-m' expression: unregisteredmark*"]
-    )
-
-
-def test_strict_allows_registered_markers_in_markexpr(
-    markexpr_pytester: Pytester,
-) -> None:
-    result = markexpr_pytester.runpytest("--strict-markers", "-m", "registered")
-    result.assert_outcomes(passed=1, deselected=1)
-
-
-def test_unregistered_markers_in_markexpr_allowed_without_strict(
-    markexpr_pytester: Pytester,
-) -> None:
-    result = markexpr_pytester.runpytest("-m", "unregisteredmark")
-    result.assert_outcomes(deselected=2)
 
 
 @pytest.mark.parametrize(
@@ -346,10 +208,8 @@ def test_unregistered_markers_in_markexpr_allowed_without_strict(
         ("xyz or xyz2", ["test_one", "test_two"]),
     ],
 )
-def test_mark_option(
-    expr: str, expected_passed: list[str | None], pytester: Pytester
-) -> None:
-    pytester.makepyfile(
+def test_mark_option(expr: str, expected_passed: str, testdir) -> None:
+    testdir.makepyfile(
         """
         import pytest
         @pytest.mark.xyz
@@ -360,68 +220,18 @@ def test_mark_option(
             pass
     """
     )
-    rec = pytester.inline_run("-m", expr)
-    passed, _skipped, _fail = rec.listoutcomes()
-    passed_str = [x.nodeid.split("::")[-1] for x in passed]
-    assert passed_str == expected_passed
-
-
-@pytest.mark.parametrize(
-    ("expr", "expected_passed"),
-    [
-        ("car(color='red')", ["test_one"]),
-        ("car(color='red') or car(color='blue')", ["test_one", "test_two"]),
-        ("car and not car(temp=5)", ["test_one", "test_three"]),
-        ("car(temp=4)", ["test_one"]),
-        ("car(temp=4) or car(temp=5)", ["test_one", "test_two"]),
-        ("car(temp=4) and car(temp=5)", []),
-        ("car(temp=-5)", ["test_three"]),
-        ("car(ac=True)", ["test_one"]),
-        ("car(ac=False)", ["test_two"]),
-        ("car(ac=None)", ["test_three"]),  # test NOT_NONE_SENTINEL
-    ],
-    ids=str,
-)
-def test_mark_option_with_kwargs(
-    expr: str, expected_passed: list[str | None], pytester: Pytester
-) -> None:
-    pytester.makepyfile(
-        """
-        import pytest
-        @pytest.mark.car
-        @pytest.mark.car(ac=True)
-        @pytest.mark.car(temp=4)
-        @pytest.mark.car(color="red")
-        def test_one():
-            pass
-        @pytest.mark.car
-        @pytest.mark.car(ac=False)
-        @pytest.mark.car(temp=5)
-        @pytest.mark.car(color="blue")
-        def test_two():
-            pass
-        @pytest.mark.car
-        @pytest.mark.car(ac=None)
-        @pytest.mark.car(temp=-5)
-        def test_three():
-            pass
-
-    """
-    )
-    rec = pytester.inline_run("-m", expr)
-    passed, _skipped, _fail = rec.listoutcomes()
-    passed_str = [x.nodeid.split("::")[-1] for x in passed]
-    assert passed_str == expected_passed
+    rec = testdir.inline_run("-m", expr)
+    passed, skipped, fail = rec.listoutcomes()
+    passed = [x.nodeid.split("::")[-1] for x in passed]
+    assert passed == expected_passed
 
 
 @pytest.mark.parametrize(
     ("expr", "expected_passed"),
     [("interface", ["test_interface"]), ("not interface", ["test_nointer"])],
 )
-def test_mark_option_custom(
-    expr: str, expected_passed: list[str], pytester: Pytester
-) -> None:
-    pytester.makeconftest(
+def test_mark_option_custom(expr: str, expected_passed: str, testdir) -> None:
+    testdir.makeconftest(
         """
         import pytest
         def pytest_collection_modifyitems(items):
@@ -430,7 +240,7 @@ def test_mark_option_custom(
                     item.add_marker(pytest.mark.interface)
     """
     )
-    pytester.makepyfile(
+    testdir.makepyfile(
         """
         def test_interface():
             pass
@@ -438,10 +248,10 @@ def test_mark_option_custom(
             pass
     """
     )
-    rec = pytester.inline_run("-m", expr)
-    passed, _skipped, _fail = rec.listoutcomes()
-    passed_str = [x.nodeid.split("::")[-1] for x in passed]
-    assert passed_str == expected_passed
+    rec = testdir.inline_run("-m", expr)
+    passed, skipped, fail = rec.listoutcomes()
+    passed = [x.nodeid.split("::")[-1] for x in passed]
+    assert passed == expected_passed
 
 
 @pytest.mark.parametrize(
@@ -456,10 +266,8 @@ def test_mark_option_custom(
         ("not (1 or 2)", ["test_interface", "test_nointer", "test_pass"]),
     ],
 )
-def test_keyword_option_custom(
-    expr: str, expected_passed: list[str], pytester: Pytester
-) -> None:
-    pytester.makepyfile(
+def test_keyword_option_custom(expr: str, expected_passed: str, testdir) -> None:
+    testdir.makepyfile(
         """
         def test_interface():
             pass
@@ -473,15 +281,15 @@ def test_keyword_option_custom(
             pass
     """
     )
-    rec = pytester.inline_run("-k", expr)
-    passed, _skipped, _fail = rec.listoutcomes()
-    passed_str = [x.nodeid.split("::")[-1] for x in passed]
-    assert passed_str == expected_passed
+    rec = testdir.inline_run("-k", expr)
+    passed, skipped, fail = rec.listoutcomes()
+    passed = [x.nodeid.split("::")[-1] for x in passed]
+    assert passed == expected_passed
 
 
-def test_keyword_option_considers_mark(pytester: Pytester) -> None:
-    pytester.copy_example("marks/marks_considered_keywords")
-    rec = pytester.inline_run("-k", "foo")
+def test_keyword_option_considers_mark(testdir):
+    testdir.copy_example("marks/marks_considered_keywords")
+    rec = testdir.inline_run("-k", "foo")
     passed = rec.listoutcomes()[0]
     assert len(passed) == 1
 
@@ -494,10 +302,8 @@ def test_keyword_option_considers_mark(pytester: Pytester) -> None:
         ("2-3", ["test_func[2-3]"]),
     ],
 )
-def test_keyword_option_parametrize(
-    expr: str, expected_passed: list[str], pytester: Pytester
-) -> None:
-    pytester.makepyfile(
+def test_keyword_option_parametrize(expr: str, expected_passed: str, testdir) -> None:
+    testdir.makepyfile(
         """
         import pytest
         @pytest.mark.parametrize("arg", [None, 1.3, "2-3"])
@@ -505,14 +311,14 @@ def test_keyword_option_parametrize(
             pass
     """
     )
-    rec = pytester.inline_run("-k", expr)
-    passed, _skipped, _fail = rec.listoutcomes()
-    passed_str = [x.nodeid.split("::")[-1] for x in passed]
-    assert passed_str == expected_passed
+    rec = testdir.inline_run("-k", expr)
+    passed, skipped, fail = rec.listoutcomes()
+    passed = [x.nodeid.split("::")[-1] for x in passed]
+    assert passed == expected_passed
 
 
-def test_parametrize_with_module(pytester: Pytester) -> None:
-    pytester.makepyfile(
+def test_parametrize_with_module(testdir):
+    testdir.makepyfile(
         """
         import pytest
         @pytest.mark.parametrize("arg", [pytest,])
@@ -520,8 +326,8 @@ def test_parametrize_with_module(pytester: Pytester) -> None:
             pass
     """
     )
-    rec = pytester.inline_run()
-    passed, _skipped, _fail = rec.listoutcomes()
+    rec = testdir.inline_run()
+    passed, skipped, fail = rec.listoutcomes()
     expected_id = "test_func[" + pytest.__name__ + "]"
     assert passed[0].nodeid.split("::")[-1] == expected_id
 
@@ -537,14 +343,8 @@ def test_parametrize_with_module(pytester: Pytester) -> None:
             "foo or or",
             "at column 8: expected not OR left parenthesis OR identifier; got or",
         ),
-        (
-            "(foo",
-            "at column 5: expected right parenthesis; got end of input",
-        ),
-        (
-            "foo bar",
-            "at column 5: expected end of input; got identifier",
-        ),
+        ("(foo", "at column 5: expected right parenthesis; got end of input",),
+        ("foo bar", "at column 5: expected end of input; got identifier",),
         (
             "or or",
             "at column 1: expected not OR left parenthesis OR identifier; got or",
@@ -553,30 +353,27 @@ def test_parametrize_with_module(pytester: Pytester) -> None:
             "not or",
             "at column 5: expected not OR left parenthesis OR identifier; got or",
         ),
-        (
-            "nonexistent_mark(non_supported='kwarg')",
-            "Keyword expressions do not support call parameters",
-        ),
     ],
 )
 def test_keyword_option_wrong_arguments(
-    expr: str, expected_error: str, pytester: Pytester, capsys
+    expr: str, expected_error: str, testdir, capsys
 ) -> None:
-    pytester.makepyfile(
+    testdir.makepyfile(
         """
             def test_func(arg):
                 pass
         """
     )
-    pytester.inline_run("-k", expr)
+    testdir.inline_run("-k", expr)
     err = capsys.readouterr().err
     assert expected_error in err
 
 
-def test_parametrized_collected_from_command_line(pytester: Pytester) -> None:
-    """Parametrized test not collected if test named specified in command
-    line issue#649."""
-    py_file = pytester.makepyfile(
+def test_parametrized_collected_from_command_line(testdir):
+    """Parametrized test not collected if test named specified
+       in command line issue#649.
+    """
+    py_file = testdir.makepyfile(
         """
         import pytest
         @pytest.mark.parametrize("arg", [None, 1.3, "2-3"])
@@ -584,14 +381,14 @@ def test_parametrized_collected_from_command_line(pytester: Pytester) -> None:
             pass
     """
     )
-    file_name = os.path.basename(py_file)
-    rec = pytester.inline_run(file_name + "::" + "test_func")
+    file_name = os.path.basename(py_file.strpath)
+    rec = testdir.inline_run(file_name + "::" + "test_func")
     rec.assertoutcome(passed=3)
 
 
-def test_parametrized_collect_with_wrong_args(pytester: Pytester) -> None:
+def test_parametrized_collect_with_wrong_args(testdir):
     """Test collect parametrized func with wrong number of args."""
-    py_file = pytester.makepyfile(
+    py_file = testdir.makepyfile(
         """
         import pytest
 
@@ -601,7 +398,7 @@ def test_parametrized_collect_with_wrong_args(pytester: Pytester) -> None:
     """
     )
 
-    result = pytester.runpytest(py_file)
+    result = testdir.runpytest(py_file)
     result.stdout.fnmatch_lines(
         [
             'test_parametrized_collect_with_wrong_args.py::test_func: in "parametrize" the number of names (2):',
@@ -612,33 +409,9 @@ def test_parametrized_collect_with_wrong_args(pytester: Pytester) -> None:
     )
 
 
-def test_parametrized_collect_with_non_sequence_values(pytester: Pytester) -> None:
-    """Test collect parametrized func with tuple-style argnames and scalar values."""
-    py_file = pytester.makepyfile(
-        """
-        import pytest
-
-        @pytest.mark.parametrize("x,", [None])
-        def test_func(x):
-            pass
-    """
-    )
-
-    result = pytester.runpytest(py_file)
-    result.stdout.fnmatch_lines(
-        [
-            "test_parametrized_collect_with_non_sequence_values.py::test_func: "
-            'in "parametrize" expected a sequence of values, '
-            "for a single value use a one-element tuple like ('value',), "
-            "got NoneType:",
-            "  None",
-        ]
-    )
-
-
-def test_parametrized_with_kwargs(pytester: Pytester) -> None:
+def test_parametrized_with_kwargs(testdir):
     """Test collect parametrized func with wrong number of args."""
-    py_file = pytester.makepyfile(
+    py_file = testdir.makepyfile(
         """
         import pytest
 
@@ -652,13 +425,13 @@ def test_parametrized_with_kwargs(pytester: Pytester) -> None:
     """
     )
 
-    result = pytester.runpytest(py_file)
+    result = testdir.runpytest(py_file)
     assert result.ret == 0
 
 
-def test_parametrize_iterator(pytester: Pytester) -> None:
-    """`parametrize` should work with generators (#5354)."""
-    py_file = pytester.makepyfile(
+def test_parametrize_iterator(testdir):
+    """parametrize should work with generators (#5354)."""
+    py_file = testdir.makepyfile(
         """\
         import pytest
 
@@ -672,16 +445,16 @@ def test_parametrize_iterator(pytester: Pytester) -> None:
             assert a >= 1
         """
     )
-    result = pytester.runpytest(py_file)
+    result = testdir.runpytest(py_file)
     assert result.ret == 0
     # should not skip any tests
     result.stdout.fnmatch_lines(["*3 passed*"])
 
 
 class TestFunctional:
-    def test_merging_markers_deep(self, pytester: Pytester) -> None:
+    def test_merging_markers_deep(self, testdir):
         # issue 199 - propagate markers into nested classes
-        p = pytester.makepyfile(
+        p = testdir.makepyfile(
             """
             import pytest
             class TestA(object):
@@ -694,15 +467,13 @@ class TestFunctional:
                         assert True
         """
         )
-        items, _rec = pytester.inline_genitems(p)
+        items, rec = testdir.inline_genitems(p)
         for item in items:
             print(item, item.keywords)
             assert [x for x in item.iter_markers() if x.name == "a"]
 
-    def test_mark_decorator_subclass_does_not_propagate_to_base(
-        self, pytester: Pytester
-    ) -> None:
-        p = pytester.makepyfile(
+    def test_mark_decorator_subclass_does_not_propagate_to_base(self, testdir):
+        p = testdir.makepyfile(
             """
             import pytest
 
@@ -717,12 +488,12 @@ class TestFunctional:
                 def test_bar(self): pass
         """
         )
-        items, _rec = pytester.inline_genitems(p)
+        items, rec = testdir.inline_genitems(p)
         self.assert_markers(items, test_foo=("a", "b"), test_bar=("a",))
 
-    def test_mark_should_not_pass_to_siebling_class(self, pytester: Pytester) -> None:
+    def test_mark_should_not_pass_to_siebling_class(self, testdir):
         """#568"""
-        p = pytester.makepyfile(
+        p = testdir.makepyfile(
             """
             import pytest
 
@@ -740,7 +511,7 @@ class TestFunctional:
 
         """
         )
-        items, _rec = pytester.inline_genitems(p)
+        items, rec = testdir.inline_genitems(p)
         base_item, sub_item, sub_item_other = items
         print(items, [x.nodeid for x in items])
         # new api segregates
@@ -748,8 +519,8 @@ class TestFunctional:
         assert not list(sub_item_other.iter_markers(name="b"))
         assert list(sub_item.iter_markers(name="b"))
 
-    def test_mark_decorator_baseclasses_merged(self, pytester: Pytester) -> None:
-        p = pytester.makepyfile(
+    def test_mark_decorator_baseclasses_merged(self, testdir):
+        p = testdir.makepyfile(
             """
             import pytest
 
@@ -768,11 +539,11 @@ class TestFunctional:
                 def test_bar(self): pass
         """
         )
-        items, _rec = pytester.inline_genitems(p)
+        items, rec = testdir.inline_genitems(p)
         self.assert_markers(items, test_foo=("a", "b", "c"), test_bar=("a", "b", "d"))
 
-    def test_mark_closest(self, pytester: Pytester) -> None:
-        p = pytester.makepyfile(
+    def test_mark_closest(self, testdir):
+        p = testdir.makepyfile(
             """
             import pytest
 
@@ -787,108 +558,14 @@ class TestFunctional:
 
         """
         )
-        items, _rec = pytester.inline_genitems(p)
+        items, rec = testdir.inline_genitems(p)
         has_own, has_inherited = items
-        has_own_marker = has_own.get_closest_marker("c")
-        has_inherited_marker = has_inherited.get_closest_marker("c")
-        assert has_own_marker is not None
-        assert has_inherited_marker is not None
-        assert has_own_marker.kwargs == {"location": "function"}
-        assert has_inherited_marker.kwargs == {"location": "class"}
+        assert has_own.get_closest_marker("c").kwargs == {"location": "function"}
+        assert has_inherited.get_closest_marker("c").kwargs == {"location": "class"}
         assert has_own.get_closest_marker("missing") is None
 
-    def test_mark_closest_default_mark_decorator(self, pytester: Pytester) -> None:
-        p = pytester.makepyfile(
-            """
-            def test_without_mark():
-                pass
-        """
-        )
-        items, _rec = pytester.inline_genitems(p)
-        (item,) = items
-        default = pytest.mark.foo(location="default")
-        assert item.get_closest_marker("foo", default) is default.mark
-
-    def test_mark_closest_mro(self, pytester: Pytester) -> None:
-        """Marks should be collected from MRO from nearest to furthest (#14329)."""
-        pytester.makepyfile(
-            """
-            import pytest
-
-
-            @pytest.mark.foo(0)
-            class TestParent:
-                def test_only_class(self, request):
-                    assert request.node.get_closest_marker("foo").args[0] == 0
-                    assert [mark.args[0] for mark in request.node.iter_markers("foo")] == [0]
-
-                @pytest.mark.foo(1)
-                def test_function_and_class(self, request):
-                    assert request.node.get_closest_marker("foo").args[0] == 1
-                    assert [mark.args[0] for mark in request.node.iter_markers("foo")] == [1, 0]
-
-
-            @pytest.mark.foo(2)
-            class TestChild(TestParent):
-                def test_only_class(self, request):
-                    assert request.node.get_closest_marker("foo").args[0] == 2
-                    assert [mark.args[0] for mark in request.node.iter_markers("foo")] == [2, 0]
-
-                @pytest.mark.foo(3)
-                def test_function_and_class(self, request):
-                    assert request.node.get_closest_marker("foo").args[0] == 3
-                    assert [mark.args[0] for mark in request.node.iter_markers("foo")] == [3, 2, 0]
-            """
-        )
-        result = pytester.runpytest()
-        result.assert_outcomes(passed=4)
-
-    def test_mark_closest_mro_with_dynamic_class_marker(
-        self, pytester: Pytester
-    ) -> None:
-        """Dynamic markers added to a Class collector via add_marker keep
-        their ``append`` semantics relative to the MRO markers (#14329).
-
-        MRO markers iterate closest-first (child=1, base=0); a marker
-        prepended with ``append=False`` must come before them, an appended
-        one (``append=True``) after them.
-        """
-        pytester.makeconftest(
-            """
-            import pytest
-
-            def pytest_collectstart(collector):
-                if getattr(collector, "name", None) == "TestChild":
-                    # resolve obj first so the MRO markers are already stored in
-                    # own_markers, giving add_marker(append=True) a defined slot
-                    # after them (prepend/insert(0) is closest regardless).
-                    collector.obj
-                    collector.add_marker(pytest.mark.foo("appended"))
-                    collector.add_marker(pytest.mark.foo("prepended"), append=False)
-            """
-        )
-        pytester.makepyfile(
-            """
-            import pytest
-
-            @pytest.mark.foo(0)
-            class TestBase:
-                pass
-
-            @pytest.mark.foo(1)
-            class TestChild(TestBase):
-                def test_it(self, request):
-                    args = [m.args[0] for m in request.node.iter_markers("foo")]
-                    # prepended (closest), MRO child->base, then appended (farthest)
-                    assert args == ["prepended", 1, 0, "appended"]
-                    assert request.node.get_closest_marker("foo").args[0] == "prepended"
-            """
-        )
-        result = pytester.runpytest()
-        result.assert_outcomes(passed=1)
-
-    def test_mark_with_wrong_marker(self, pytester: Pytester) -> None:
-        reprec = pytester.inline_runsource(
+    def test_mark_with_wrong_marker(self, testdir):
+        reprec = testdir.inline_runsource(
             """
                 import pytest
                 class pytestmark(object):
@@ -901,8 +578,8 @@ class TestFunctional:
         assert len(values) == 1
         assert "TypeError" in str(values[0].longrepr)
 
-    def test_mark_dynamically_in_funcarg(self, pytester: Pytester) -> None:
-        pytester.makeconftest(
+    def test_mark_dynamically_in_funcarg(self, testdir):
+        testdir.makeconftest(
             """
             import pytest
             @pytest.fixture
@@ -913,17 +590,17 @@ class TestFunctional:
                 terminalreporter._tw.line("keyword: %s" % values[0].keywords)
         """
         )
-        pytester.makepyfile(
+        testdir.makepyfile(
             """
             def test_func(arg):
                 pass
         """
         )
-        result = pytester.runpytest()
+        result = testdir.runpytest()
         result.stdout.fnmatch_lines(["keyword: *hello*"])
 
-    def test_no_marker_match_on_unmarked_names(self, pytester: Pytester) -> None:
-        p = pytester.makepyfile(
+    def test_no_marker_match_on_unmarked_names(self, testdir):
+        p = testdir.makepyfile(
             """
             import pytest
             @pytest.mark.shouldmatch
@@ -934,15 +611,15 @@ class TestFunctional:
                 assert 1
         """
         )
-        reprec = pytester.inline_run("-m", "test_unmarked", p)
+        reprec = testdir.inline_run("-m", "test_unmarked", p)
         passed, skipped, failed = reprec.listoutcomes()
         assert len(passed) + len(skipped) + len(failed) == 0
         dlist = reprec.getcalls("pytest_deselected")
         deselected_tests = dlist[0].items
         assert len(deselected_tests) == 2
 
-    def test_keywords_at_node_level(self, pytester: Pytester) -> None:
-        pytester.makepyfile(
+    def test_keywords_at_node_level(self, testdir):
+        testdir.makepyfile(
             """
             import pytest
             @pytest.fixture(scope="session", autouse=True)
@@ -960,22 +637,22 @@ class TestFunctional:
                 pass
         """
         )
-        reprec = pytester.inline_run()
+        reprec = testdir.inline_run()
         reprec.assertoutcome(passed=1)
 
-    def test_keyword_added_for_session(self, pytester: Pytester) -> None:
-        pytester.makeconftest(
+    def test_keyword_added_for_session(self, testdir):
+        testdir.makeconftest(
             """
             import pytest
             def pytest_collection_modifyitems(session):
                 session.add_marker("mark1")
                 session.add_marker(pytest.mark.mark2)
                 session.add_marker(pytest.mark.mark3)
-                with pytest.raises(ValueError):
-                    session.add_marker(10)
+                pytest.raises(ValueError, lambda:
+                        session.add_marker(10))
         """
         )
-        pytester.makepyfile(
+        testdir.makepyfile(
             """
             def test_some(request):
                 assert "mark1" in request.keywords
@@ -988,25 +665,26 @@ class TestFunctional:
                 assert marker.kwargs == {}
         """
         )
-        reprec = pytester.inline_run("-m", "mark1")
+        reprec = testdir.inline_run("-m", "mark1")
         reprec.assertoutcome(passed=1)
 
-    def assert_markers(self, items, **expected) -> None:
-        """Assert that given items have expected marker names applied to them.
-        expected should be a dict of (item name -> seq of expected marker names).
+    def assert_markers(self, items, **expected):
+        """assert that given items have expected marker names applied to them.
+        expected should be a dict of (item name -> seq of expected marker names)
 
-        Note: this could be moved to ``pytester`` if proven to be useful
+        .. note:: this could be moved to ``testdir`` if proven to be useful
         to other modules.
         """
+
         items = {x.name: x for x in items}
         for name, expected_markers in expected.items():
             markers = {m.name for m in items[name].iter_markers()}
             assert markers == set(expected_markers)
 
     @pytest.mark.filterwarnings("ignore")
-    def test_mark_from_parameters(self, pytester: Pytester) -> None:
+    def test_mark_from_parameters(self, testdir):
         """#1540"""
-        pytester.makepyfile(
+        testdir.makepyfile(
             """
             import pytest
 
@@ -1025,12 +703,12 @@ class TestFunctional:
                 assert True
         """
         )
-        reprec = pytester.inline_run()
+        reprec = testdir.inline_run()
         reprec.assertoutcome(skipped=1)
 
-    def test_reevaluate_dynamic_expr(self, pytester: Pytester) -> None:
+    def test_reevaluate_dynamic_expr(self, testdir):
         """#7360"""
-        py_file1 = pytester.makepyfile(
+        py_file1 = testdir.makepyfile(
             test_reevaluate_dynamic_expr1="""
             import pytest
 
@@ -1041,7 +719,7 @@ class TestFunctional:
                 assert True
         """
         )
-        py_file2 = pytester.makepyfile(
+        py_file2 = testdir.makepyfile(
             test_reevaluate_dynamic_expr2="""
             import pytest
 
@@ -1053,15 +731,15 @@ class TestFunctional:
         """
         )
 
-        file_name1 = os.path.basename(py_file1)
-        file_name2 = os.path.basename(py_file2)
-        reprec = pytester.inline_run(file_name1, file_name2)
+        file_name1 = os.path.basename(py_file1.strpath)
+        file_name2 = os.path.basename(py_file2.strpath)
+        reprec = testdir.inline_run(file_name1, file_name2)
         reprec.assertoutcome(passed=1, skipped=1)
 
 
 class TestKeywordSelection:
-    def test_select_simple(self, pytester: Pytester) -> None:
-        file_test = pytester.makepyfile(
+    def test_select_simple(self, testdir):
+        file_test = testdir.makepyfile(
             """
             def test_one():
                 assert 0
@@ -1072,8 +750,8 @@ class TestKeywordSelection:
         )
 
         def check(keyword, name):
-            reprec = pytester.inline_run("-s", "-k", keyword, file_test)
-            _passed, _skipped, failed = reprec.listoutcomes()
+            reprec = testdir.inline_run("-s", "-k", keyword, file_test)
+            passed, skipped, failed = reprec.listoutcomes()
             assert len(failed) == 1
             assert failed[0].nodeid.split("::")[-1] == name
             assert len(reprec.getcalls("pytest_deselected")) == 1
@@ -1093,8 +771,8 @@ class TestKeywordSelection:
             "xxx and TestClass and test_2",
         ],
     )
-    def test_select_extra_keywords(self, pytester: Pytester, keyword) -> None:
-        p = pytester.makepyfile(
+    def test_select_extra_keywords(self, testdir, keyword):
+        p = testdir.makepyfile(
             test_select="""
             def test_1():
                 pass
@@ -1103,71 +781,58 @@ class TestKeywordSelection:
                     pass
         """
         )
-        pytester.makepyfile(
+        testdir.makepyfile(
             conftest="""
             import pytest
-            @pytest.hookimpl(wrapper=True)
+            @pytest.hookimpl(hookwrapper=True)
             def pytest_pycollect_makeitem(name):
-                item = yield
+                outcome = yield
                 if name == "TestClass":
+                    item = outcome.get_result()
                     item.extra_keyword_matches.add("xxx")
-                return item
         """
         )
-        reprec = pytester.inline_run(p.parent, "-s", "-k", keyword)
+        reprec = testdir.inline_run(p.dirpath(), "-s", "-k", keyword)
         print("keyword", repr(keyword))
-        passed, _skipped, _failed = reprec.listoutcomes()
+        passed, skipped, failed = reprec.listoutcomes()
         assert len(passed) == 1
         assert passed[0].nodeid.endswith("test_2")
         dlist = reprec.getcalls("pytest_deselected")
         assert len(dlist) == 1
         assert dlist[0].items[0].name == "test_1"
 
-    def test_keyword_extra(self, pytester: Pytester) -> None:
-        p = pytester.makepyfile(
+    def test_select_starton(self, testdir):
+        threepass = testdir.makepyfile(
+            test_threepass="""
+            def test_one(): assert 1
+            def test_two(): assert 1
+            def test_three(): assert 1
+        """
+        )
+        reprec = testdir.inline_run("-k", "test_two:", threepass)
+        passed, skipped, failed = reprec.listoutcomes()
+        assert len(passed) == 2
+        assert not failed
+        dlist = reprec.getcalls("pytest_deselected")
+        assert len(dlist) == 1
+        item = dlist[0].items[0]
+        assert item.name == "test_one"
+
+    def test_keyword_extra(self, testdir):
+        p = testdir.makepyfile(
             """
            def test_one():
                assert 0
            test_one.mykeyword = True
         """
         )
-        reprec = pytester.inline_run("-k", "mykeyword", p)
-        _passed, _skipped, failed = reprec.countoutcomes()
+        reprec = testdir.inline_run("-k", "mykeyword", p)
+        passed, skipped, failed = reprec.countoutcomes()
         assert failed == 1
 
-    @pytest.mark.parametrize("keyword", ["pytestmark", "wrapped", "cache_parameters"])
-    def test_no_match_on_ignored_function_attributes(
-        self, pytester: Pytester, keyword: str
-    ) -> None:
-        """`-k` ignores attributes that end up in a test function's __dict__
-        without being meant as keywords (#4569)."""
-        pytester.makepyfile(
-            """
-            import functools
-            import pytest
-
-            def deco(fn):
-                @functools.wraps(fn)
-                def wrapper(*args, **kwargs):
-                    return fn(*args, **kwargs)
-                return wrapper
-
-            @pytest.mark.some_mark
-            def test_marked(): pass
-
-            @deco
-            def test_decorated(): pass
-
-            @functools.lru_cache
-            def test_cached(): pass
-            """
-        )
-        result = pytester.runpytest("-k", keyword)
-        result.assert_outcomes(deselected=3)
-
     @pytest.mark.xfail
-    def test_keyword_extra_dash(self, pytester: Pytester) -> None:
-        p = pytester.makepyfile(
+    def test_keyword_extra_dash(self, testdir):
+        p = testdir.makepyfile(
             """
            def test_one():
                assert 0
@@ -1176,56 +841,44 @@ class TestKeywordSelection:
         )
         # with argparse the argument to an option cannot
         # start with '-'
-        reprec = pytester.inline_run("-k", "-mykeyword", p)
+        reprec = testdir.inline_run("-k", "-mykeyword", p)
         passed, skipped, failed = reprec.countoutcomes()
         assert passed + skipped + failed == 0
 
     @pytest.mark.parametrize(
-        "keyword",
-        ["__", "+", ".."],
+        "keyword", ["__", "+", ".."],
     )
-    def test_no_magic_values(self, pytester: Pytester, keyword: str) -> None:
+    def test_no_magic_values(self, testdir, keyword: str) -> None:
         """Make sure the tests do not match on magic values,
         no double underscored values, like '__dict__' and '+'.
         """
-        p = pytester.makepyfile(
+        p = testdir.makepyfile(
             """
             def test_one(): assert 1
         """
         )
 
-        reprec = pytester.inline_run("-k", keyword, p)
+        reprec = testdir.inline_run("-k", keyword, p)
         passed, skipped, failed = reprec.countoutcomes()
         dlist = reprec.getcalls("pytest_deselected")
         assert passed + skipped + failed == 0
         deselected_tests = dlist[0].items
         assert len(deselected_tests) == 1
 
-    def test_no_match_directories_outside_the_suite(
-        self,
-        pytester: Pytester,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """`-k` should not match against directories containing the test suite (#7040)."""
-        pytester.makefile(
-            **{
-                "suite/pytest": """[pytest]""",
-            },
-            ext=".ini",
+    def test_no_match_directories_outside_the_suite(self, testdir):
+        """
+        -k should not match against directories containing the test suite (#7040).
+        """
+        test_contents = """
+            def test_aaa(): pass
+            def test_ddd(): pass
+        """
+        testdir.makepyfile(
+            **{"ddd/tests/__init__.py": "", "ddd/tests/test_foo.py": test_contents}
         )
-        pytester.makepyfile(
-            **{
-                "suite/ddd/tests/__init__.py": "",
-                "suite/ddd/tests/test_foo.py": """
-                def test_aaa(): pass
-                def test_ddd(): pass
-            """,
-            }
-        )
-        monkeypatch.chdir(pytester.path / "suite")
 
-        def get_collected_names(*args: str) -> list[str]:
-            _, rec = pytester.inline_genitems(*args)
+        def get_collected_names(*args):
+            _, rec = testdir.inline_genitems(*args)
             calls = rec.getcalls("pytest_collection_finish")
             assert len(calls) == 1
             return [x.name for x in calls[0].session.items]
@@ -1234,107 +887,13 @@ class TestKeywordSelection:
         assert get_collected_names() == ["test_aaa", "test_ddd"]
 
         # do not collect anything based on names outside the collection tree
-        assert get_collected_names("-k", pytester._name) == []
+        assert get_collected_names("-k", testdir.tmpdir.basename) == []
 
-    def test_keyword_matches_marks_from_parents(self, pytester: Pytester) -> None:
-        """`-k` matches marker names from the module, class and base classes."""
-        pytester.makepyfile(
-            """
-            import pytest
-            pytestmark = pytest.mark.modmark
-
-            @pytest.mark.basemark
-            class Base:
-                def test_inherited(self): pass
-
-            @pytest.mark.classmark
-            class TestClass(Base):
-                def test_method(self): pass
-
-            def test_toplevel(): pass
-            """
-        )
-        for keyword, selected in [
-            ("modmark", 3),
-            ("classmark", 2),
-            ("basemark", 2),
-        ]:
-            result = pytester.runpytest("-k", keyword)
-            result.assert_outcomes(passed=selected, deselected=3 - selected)
-
-    def test_keyword_does_not_match_mark_arguments(self, pytester: Pytester) -> None:
-        """`-k` matches marker names, not what the marker was called with."""
-        pytester.makepyfile(
-            """
-            import pytest
-
-            @pytest.mark.mymark("someargument", somekwarg="anotherargument")
-            def test_one(): pass
-            """
-        )
-        for keyword in ["someargument", "anotherargument", "somekwarg"]:
-            result = pytester.runpytest("-k", keyword)
-            result.assert_outcomes(deselected=1)
-
-    def test_keyword_matches_dynamically_added_mark(self, pytester: Pytester) -> None:
-        """A mark added in a conftest `pytest_collection_modifyitems` is seen by
-        `-k`, because conftest hook implementations run before the ones of the
-        mark plugin doing the deselection."""
-        pytester.makeconftest(
-            """
-            def pytest_collection_modifyitems(items):
-                for item in items:
-                    if item.name == "test_one":
-                        item.add_marker("addedmark")
-            """
-        )
-        pytester.makepyfile(
-            """
-            def test_one(): pass
-            def test_two(): pass
-            """
-        )
-        result = pytester.runpytest("-k", "addedmark")
-        result.assert_outcomes(passed=1, deselected=1)
-
-    def test_keyword_matches_item_extra_keyword_matches(
-        self, pytester: Pytester
-    ) -> None:
-        """`extra_keyword_matches` is honoured on the item itself, not just on
-        a parent collector."""
-        pytester.makeconftest(
-            """
-            def pytest_collection_modifyitems(items):
-                for item in items:
-                    if item.name == "test_one":
-                        item.extra_keyword_matches.add("extrakeyword")
-            """
-        )
-        pytester.makepyfile(
-            """
-            def test_one(): pass
-            def test_two(): pass
-            """
-        )
-        result = pytester.runpytest("-k", "extrakeyword")
-        result.assert_outcomes(passed=1, deselected=1)
-
-    @pytest.mark.parametrize("option", ["-k", "-m"])
-    def test_writing_to_keywords_does_not_select(
-        self, pytester: Pytester, option: str
-    ) -> None:
-        """Writing into `item.keywords` does not make a test selectable: `-k`
-        collects its names separately, and `-m` only looks at markers."""
-        pytester.makeconftest(
-            """
-            def pytest_collection_modifyitems(items):
-                for item in items:
-                    item.keywords["setviakeywords"] = True
-            """
-        )
-        pytester.makepyfile("def test_one(): pass")
-        result = pytester.runpytest(option, "setviakeywords")
-        result.assert_outcomes(deselected=1)
+        # "-k ddd" should only collect "test_ddd", but not
+        # 'test_aaa' just because one of its parent directories is named "ddd";
+        # this was matched previously because Package.name would contain the full path
+        # to the package
+        assert get_collected_names("-k", "ddd") == ["test_ddd"]
 
 
 class TestMarkDecorator:
@@ -1347,7 +906,7 @@ class TestMarkDecorator:
             ("foo", pytest.mark.bar(), False),
         ],
     )
-    def test__eq__(self, lhs, rhs, expected) -> None:
+    def test__eq__(self, lhs, rhs, expected):
         assert (lhs == rhs) == expected
 
     def test_aliases(self) -> None:
@@ -1357,26 +916,25 @@ class TestMarkDecorator:
         assert md.kwargs == {"three": 3}
 
 
-@pytest.mark.parametrize("mark", [None, "skip", "xfail"])
-def test_parameterset_for_parametrize_marks(
-    pytester: Pytester, mark: _EmptyParameterSetMark | None
-) -> None:
+@pytest.mark.parametrize("mark", [None, "", "skip", "xfail"])
+def test_parameterset_for_parametrize_marks(testdir, mark):
     if mark is not None:
-        pytester.makeini(
-            f"""
+        testdir.makeini(
+            """
         [pytest]
-        {EMPTY_PARAMETERSET_OPTION}={mark}
-        """
+        {}={}
+        """.format(
+                EMPTY_PARAMETERSET_OPTION, mark
+            )
         )
 
-    config = pytester.parseconfig()
-    from _pytest.mark import get_empty_parameterset_mark
-    from _pytest.mark import pytest_configure
+    config = testdir.parseconfig()
+    from _pytest.mark import pytest_configure, get_empty_parameterset_mark
 
     pytest_configure(config)
     result_mark = get_empty_parameterset_mark(config, ["a"], all)
-    if mark is None:
-        # normalize to the default
+    if mark in (None, ""):
+        # normalize to the requested name
         mark = "skip"
     assert result_mark.name == mark
     assert result_mark.kwargs["reason"].startswith("got empty parameter set ")
@@ -1384,34 +942,18 @@ def test_parameterset_for_parametrize_marks(
         assert result_mark.kwargs.get("run") is False
 
 
-def test_parameterset_for_parametrize_marks_invalid(pytester: Pytester) -> None:
-    pytester.makeini(
-        f"""
-        [pytest]
-        {EMPTY_PARAMETERSET_OPTION}=dontcare
+def test_parameterset_for_fail_at_collect(testdir):
+    testdir.makeini(
         """
-    )
-    result = pytester.runpytest()
-    assert result.ret == pytest.ExitCode.USAGE_ERROR
-    result.stderr.fnmatch_lines(
-        [
-            f"*ERROR: *: config option '{EMPTY_PARAMETERSET_OPTION}' expects one of "
-            "'skip' | 'xfail' | 'fail_at_collect', got 'dontcare'"
-        ]
-    )
-
-
-def test_parameterset_for_fail_at_collect(pytester: Pytester) -> None:
-    pytester.makeini(
-        f"""
     [pytest]
-    {EMPTY_PARAMETERSET_OPTION}=fail_at_collect
-    """
+    {}=fail_at_collect
+    """.format(
+            EMPTY_PARAMETERSET_OPTION
+        )
     )
 
-    config = pytester.parseconfig()
-    from _pytest.mark import get_empty_parameterset_mark
-    from _pytest.mark import pytest_configure
+    config = testdir.parseconfig()
+    from _pytest.mark import pytest_configure, get_empty_parameterset_mark
 
     pytest_configure(config)
 
@@ -1421,7 +963,7 @@ def test_parameterset_for_fail_at_collect(pytester: Pytester) -> None:
     ):
         get_empty_parameterset_mark(config, ["a"], pytest_configure)
 
-    p1 = pytester.makepyfile(
+    p1 = testdir.makepyfile(
         """
         import pytest
 
@@ -1430,7 +972,7 @@ def test_parameterset_for_fail_at_collect(pytester: Pytester) -> None:
             pass
         """
     )
-    result = pytester.runpytest(str(p1))
+    result = testdir.runpytest(str(p1))
     result.stdout.fnmatch_lines(
         [
             "collected 0 items / 1 error",
@@ -1442,34 +984,13 @@ def test_parameterset_for_fail_at_collect(pytester: Pytester) -> None:
     assert result.ret == ExitCode.INTERRUPTED
 
 
-def test_paramset_empty_no_idfunc(
-    pytester: Pytester, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """An empty parameter set should not call the user provided id function (#13031)."""
-    p1 = pytester.makepyfile(
-        """
-        import pytest
-
-        def idfunc(value):
-            raise ValueError()
-        @pytest.mark.parametrize("param", [], ids=idfunc)
-        def test(param):
-            pass
-        """
-    )
-    result = pytester.runpytest(p1, "-v", "-rs")
-    result.stdout.fnmatch_lines(
-        [
-            "* collected 1 item",
-            "test_paramset_empty_no_idfunc* SKIPPED *",
-            "SKIPPED [1] test_paramset_empty_no_idfunc.py:5: got empty parameter set for (param)",
-            "*= 1 skipped in *",
-        ]
-    )
+def test_parameterset_for_parametrize_bad_markname(testdir):
+    with pytest.raises(pytest.UsageError):
+        test_parameterset_for_parametrize_marks(testdir, "bad")
 
 
-def test_mark_expressions_no_smear(pytester: Pytester) -> None:
-    pytester.makepyfile(
+def test_mark_expressions_no_smear(testdir):
+    testdir.makepyfile(
         """
         import pytest
 
@@ -1487,7 +1008,7 @@ def test_mark_expressions_no_smear(pytester: Pytester) -> None:
     """
     )
 
-    reprec = pytester.inline_run("-m", "FOO")
+    reprec = testdir.inline_run("-m", "FOO")
     passed, skipped, failed = reprec.countoutcomes()
     dlist = reprec.getcalls("pytest_deselected")
     assert passed == 1
@@ -1495,26 +1016,19 @@ def test_mark_expressions_no_smear(pytester: Pytester) -> None:
     deselected_tests = dlist[0].items
     assert len(deselected_tests) == 1
 
-    # Marks used to smear onto the shared base class function object, so that
-    # -k FOO matched both subclasses; it no longer does.
-    reprec_keywords = pytester.inline_run("-k", "FOO")
-    passed_k, skipped_k, failed_k = reprec_keywords.countoutcomes()
-    assert passed_k == 1
-    assert skipped_k == failed_k == 0
-
-    # -m matches marker names exactly, so the case has to match too.
-    reprec_lower = pytester.inline_run("-m", "foo")
-    assert reprec_lower.countoutcomes() == [0, 0, 0]
+    # todo: fixed
+    # keywords smear - expected behaviour
+    # reprec_keywords = testdir.inline_run("-k", "FOO")
+    # passed_k, skipped_k, failed_k = reprec_keywords.countoutcomes()
+    # assert passed_k == 2
+    # assert skipped_k == failed_k == 0
 
 
-def test_addmarker_order(pytester) -> None:
-    session = mock.Mock(spec=Collector)
+def test_addmarker_order():
+    session = mock.Mock()
     session.own_markers = []
-    session._iter_own_markers_closest_first.return_value = session.own_markers
     session.parent = None
     session.nodeid = ""
-    session.id = NodeId(path="")
-    session.path = pytester.path
     node = Node.from_parent(session, name="Test")
     node.add_marker("foo")
     node.add_marker("bar")
@@ -1524,9 +1038,9 @@ def test_addmarker_order(pytester) -> None:
 
 
 @pytest.mark.filterwarnings("ignore")
-def test_markers_from_parametrize(pytester: Pytester) -> None:
+def test_markers_from_parametrize(testdir):
     """#3605"""
-    pytester.makepyfile(
+    testdir.makepyfile(
         """
         import pytest
 
@@ -1557,7 +1071,7 @@ def test_markers_from_parametrize(pytester: Pytester) -> None:
     """
     )
 
-    result = pytester.runpytest()
+    result = testdir.runpytest()
     result.assert_outcomes(passed=4)
 
 
@@ -1565,21 +1079,17 @@ def test_pytest_param_id_requires_string() -> None:
     with pytest.raises(TypeError) as excinfo:
         pytest.param(id=True)  # type: ignore[arg-type]
     (msg,) = excinfo.value.args
-    expected = (
-        "Expected id to be a string or a `pytest.HIDDEN_PARAM` sentinel, "
-        "got <class 'bool'>: True"
-    )
-    assert msg == expected
+    assert msg == "Expected id to be a string, got <class 'bool'>: True"
 
 
 @pytest.mark.parametrize("s", (None, "hello world"))
-def test_pytest_param_id_allows_none_or_string(s) -> None:
+def test_pytest_param_id_allows_none_or_string(s):
     assert pytest.param(id=s)
 
 
-@pytest.mark.parametrize("expr", ("NOT internal_err", "NOT (internal_err)", "bogus="))
-def test_marker_expr_eval_failure_handling(pytester: Pytester, expr) -> None:
-    foo = pytester.makepyfile(
+@pytest.mark.parametrize("expr", ("NOT internal_err", "NOT (internal_err)", "bogus/"))
+def test_marker_expr_eval_failure_handling(testdir, expr):
+    foo = testdir.makepyfile(
         """
         import pytest
 
@@ -1588,461 +1098,7 @@ def test_marker_expr_eval_failure_handling(pytester: Pytester, expr) -> None:
             pass
         """
     )
-    expected = f"ERROR: Wrong expression passed to '-m': {expr}: *"
-    result = pytester.runpytest(foo, "-m", expr)
+    expected = "ERROR: Wrong expression passed to '-m': {}: *".format(expr)
+    result = testdir.runpytest(foo, "-m", expr)
     result.stderr.fnmatch_lines([expected])
     assert result.ret == ExitCode.USAGE_ERROR
-
-
-def test_mark_mro() -> None:
-    xfail = pytest.mark.xfail
-
-    @xfail("a")
-    class A:
-        pass
-
-    @xfail("b")
-    class B:
-        pass
-
-    @xfail("c")
-    class C(A, B):
-        pass
-
-    from _pytest.mark.structures import get_unpacked_marks
-
-    all_marks = get_unpacked_marks(C)
-
-    assert all_marks == [xfail("b").mark, xfail("a").mark, xfail("c").mark]
-
-    assert get_unpacked_marks(C, consider_mro=False) == [xfail("c").mark]
-
-
-def test_pytestmark_accepts_any_sequence() -> None:
-    """``pytestmark`` may be any sequence of marks, not just a list."""
-    from _pytest.mark.structures import get_unpacked_marks
-
-    xfail = pytest.mark.xfail
-
-    class A:
-        pytestmark: tuple[pytest.MarkDecorator, ...] = (xfail("a"), xfail("b"))
-
-    class B(A):
-        pytestmark = (xfail("c"),)
-
-    assert get_unpacked_marks(A, consider_mro=False) == [
-        xfail("a").mark,
-        xfail("b").mark,
-    ]
-    assert get_unpacked_marks(B) == [
-        xfail("a").mark,
-        xfail("b").mark,
-        xfail("c").mark,
-    ]
-
-    class Single:
-        pytestmark = xfail("single")
-
-    assert get_unpacked_marks(Single) == [xfail("single").mark]
-
-
-def test_pytestmark_string_reports_the_string() -> None:
-    """A ``str`` is not unpacked as a sequence, so the error names it."""
-    from _pytest.mark.structures import get_unpacked_marks
-
-    class Oops:
-        pytestmark = "xfail"
-
-    with pytest.raises(TypeError, match="got 'xfail' instead of Mark"):
-        get_unpacked_marks(Oops)
-
-
-def test_pytestmark_tuple_on_module_and_class(pytester: Pytester) -> None:
-    """End to end: tuple ``pytestmark`` works at module and class level."""
-    pytester.makepyfile(
-        """
-        import pytest
-
-        pytestmark = (pytest.mark.mod_a, pytest.mark.mod_b)
-
-        class TestBase:
-            pytestmark = (pytest.mark.base,)
-
-        class TestChild(TestBase):
-            pytestmark = (pytest.mark.child,)
-
-            def test_it(self, request):
-                names = [mark.name for mark in request.node.iter_markers()]
-                assert names == ["child", "base", "mod_a", "mod_b"]
-        """
-    )
-    result = pytester.runpytest("-W", "ignore::pytest.PytestUnknownMarkWarning")
-    result.assert_outcomes(passed=1)
-
-
-# @pytest.mark.issue("https://github.com/pytest-dev/pytest/issues/10447")
-def test_mark_fixture_order_mro(pytester: Pytester):
-    """This ensures we walk marks of the mro starting with the base classes
-    the action at a distance fixtures are taken as minimal example from a real project
-
-    """
-    foo = pytester.makepyfile(
-        """
-        import pytest
-
-        @pytest.fixture
-        def add_attr1(request):
-            request.instance.attr1 = object()
-
-
-        @pytest.fixture
-        def add_attr2(request):
-            request.instance.attr2 = request.instance.attr1
-
-
-        @pytest.mark.usefixtures('add_attr1')
-        class Parent:
-            pass
-
-
-        @pytest.mark.usefixtures('add_attr2')
-        class TestThings(Parent):
-            def test_attrs(self):
-                assert self.attr1 == self.attr2
-        """
-    )
-    result = pytester.runpytest(foo)
-    result.assert_outcomes(passed=1)
-
-
-def test_mark_usefixtures_order_unaffected_by_mro(pytester: Pytester) -> None:
-    """Closest-first marker *lookup* must not reorder ``usefixtures`` setup.
-
-    ``usefixtures`` markers compose rather than shadow each other, so they keep
-    following ``own_markers`` storage order: base class before subclass, and
-    stacked decorators bottom-up (#14329).
-    """
-    pytester.makepyfile(
-        """
-        import pytest
-
-        order = []
-
-        @pytest.fixture
-        def mod(): order.append("mod")
-
-        @pytest.fixture
-        def base(): order.append("base")
-
-        @pytest.fixture
-        def first(): order.append("first")
-
-        @pytest.fixture
-        def second(): order.append("second")
-
-        pytestmark = pytest.mark.usefixtures("mod")
-
-        @pytest.mark.usefixtures("base")
-        class Base:
-            pass
-
-        @pytest.mark.usefixtures("first")
-        @pytest.mark.usefixtures("second")
-        class TestThings(Base):
-            def test_order(self):
-                assert order == ["base", "second", "first", "mod"]
-        """
-    )
-    result = pytester.runpytest()
-    result.assert_outcomes(passed=1)
-
-
-def test_mark_parametrize_ids_unaffected_by_mro(pytester: Pytester) -> None:
-    """Closest-first marker *lookup* must not reorder ``parametrize`` IDs.
-
-    An inherited class-level ``parametrize`` keeps composing base-first, so the
-    generated IDs stay what they were before #14329.
-    """
-    pytester.makepyfile(
-        """
-        import pytest
-
-        @pytest.mark.parametrize("a", ["x"])
-        class Base:
-            pass
-
-        @pytest.mark.parametrize("b", [1])
-        class TestChild(Base):
-            def test_it(self, a, b):
-                pass
-        """
-    )
-    result = pytester.runpytest("--collect-only", "-q")
-    result.stdout.fnmatch_lines(["*::TestChild::test_it[[]x-1[]]"])
-
-
-def test_mark_mro_marker_object_reused_by_add_marker(pytester: Pytester) -> None:
-    """A mark object applied via the MRO *and* added dynamically must not
-    confuse the closest-first reordering of a Class collector (#14329)."""
-    pytester.makeconftest(
-        """
-        import pytest
-
-        shared = pytest.mark.foo("shared")
-
-        def pytest_collectstart(collector):
-            if getattr(collector, "name", None) == "TestChild":
-                collector.obj  # resolve, so the MRO markers are in own_markers
-                collector.add_marker(shared)
-        """
-    )
-    pytester.makepyfile(
-        """
-        import pytest
-
-        from conftest import shared
-
-        @shared
-        class TestBase:
-            pass
-
-        class TestChild(TestBase):
-            def test_it(self, request):
-                args = [m.args[0] for m in request.node.iter_markers("foo")]
-                assert args == ["shared", "shared"]
-        """
-    )
-    result = pytester.runpytest()
-    result.assert_outcomes(passed=1)
-
-
-def test_mark_iter_markers_does_not_resolve_class_obj(pytester: Pytester) -> None:
-    """Iterating a Class collector's markers must not force ``obj`` resolution.
-
-    Importing the class is a side effect a plugin inspecting markers during
-    collection has no reason to trigger, so without a resolved ``obj`` the
-    stored ``own_markers`` are yielded as-is (#14329).
-    """
-    pytester.makeconftest(
-        """
-        import pytest
-
-        seen = []
-
-        def pytest_collectstart(collector):
-            if getattr(collector, "name", None) == "TestChild":
-                collector.add_marker(pytest.mark.foo("dynamic"))
-                args = [m.args[0] for m in collector.iter_markers("foo")]
-                seen.append((args, getattr(collector, "_obj", None) is None))
-
-        def pytest_sessionfinish():
-            assert seen == [(["dynamic"], True)], seen
-        """
-    )
-    pytester.makepyfile(
-        """
-        import pytest
-
-        @pytest.mark.foo(0)
-        class TestBase:
-            pass
-
-        @pytest.mark.foo(1)
-        class TestChild(TestBase):
-            def test_it(self):
-                pass
-        """
-    )
-    result = pytester.runpytest()
-    result.assert_outcomes(passed=1)
-
-
-@pytest.mark.parametrize(
-    "rewrite, expected",
-    [
-        pytest.param(
-            "collector.own_markers.insert(0, pytest.mark.foo('inserted').mark)",
-            ["inserted", "child", "base"],
-            id="insert-before-run",
-        ),
-        pytest.param(
-            "collector.add_marker(pytest.mark.foo('prepended'), append=False)",
-            ["prepended", "child", "base"],
-            id="add_marker-prepend",
-        ),
-        pytest.param(
-            "del collector.own_markers[0]",
-            ["child"],
-            id="run-broken",
-        ),
-    ],
-)
-def test_mark_class_own_markers_rewritten_by_plugin(
-    pytester: Pytester, rewrite: str, expected: list[str]
-) -> None:
-    """A plugin shifting the MRO run in ``own_markers`` must not make marker
-    iteration splice a stale run back in, losing or duplicating marks; a run
-    it broke up is iterated as stored (#14329)."""
-    pytester.makeconftest(
-        f"""
-        import pytest
-
-        def pytest_collectstart(collector):
-            if getattr(collector, "name", None) == "TestChild":
-                collector.obj  # resolve, so the MRO run is recorded
-                {rewrite}
-        """
-    )
-    pytester.makepyfile(
-        f"""
-        import pytest
-
-        @pytest.mark.foo("base")
-        class TestBase:
-            pass
-
-        @pytest.mark.foo("child")
-        class TestChild(TestBase):
-            def test_it(self, request):
-                args = [m.args[0] for m in request.node.iter_markers("foo")]
-                assert args == {expected!r}
-        """
-    )
-    result = pytester.runpytest()
-    result.assert_outcomes(passed=1)
-
-
-def test_mark_class_own_markers_emptied_by_plugin(pytester: Pytester) -> None:
-    """A plugin rewriting ``own_markers`` must not make marker iteration splice
-    a stale MRO run back in (#14329)."""
-    pytester.makeconftest(
-        """
-        import pytest
-
-        def pytest_collectstart(collector):
-            if getattr(collector, "name", None) == "TestChild":
-                collector.obj  # resolve, so the MRO run is recorded
-                collector.own_markers.clear()
-        """
-    )
-    pytester.makepyfile(
-        """
-        import pytest
-
-        @pytest.mark.foo(0)
-        class TestBase:
-            pass
-
-        @pytest.mark.foo(1)
-        class TestChild(TestBase):
-            def test_it(self, request):
-                assert list(request.node.iter_markers("foo")) == []
-        """
-    )
-    result = pytester.runpytest()
-    result.assert_outcomes(passed=1)
-
-
-def test_mark_parametrize_over_staticmethod(pytester: Pytester) -> None:
-    """Check that applying marks works as intended on classmethods and staticmethods.
-
-    Regression test for #12863.
-    """
-    pytester.makepyfile(
-        """
-        import pytest
-
-        class TestClass:
-            @pytest.mark.parametrize("value", [1, 2])
-            @classmethod
-            def test_classmethod_wrapper(cls, value: int):
-                assert value in [1, 2]
-
-            @classmethod
-            @pytest.mark.parametrize("value", [1, 2])
-            def test_classmethod_wrapper_on_top(cls, value: int):
-                assert value in [1, 2]
-
-            @pytest.mark.parametrize("value", [1, 2])
-            @staticmethod
-            def test_staticmethod_wrapper(value: int):
-                assert value in [1, 2]
-
-            @staticmethod
-            @pytest.mark.parametrize("value", [1, 2])
-            def test_staticmethod_wrapper_on_top(value: int):
-                assert value in [1, 2]
-        """
-    )
-    result = pytester.runpytest()
-    result.assert_outcomes(passed=8)
-
-
-def test_fixture_disallow_on_marked_functions() -> None:
-    """Test that applying @pytest.fixture to a marked function errors (#3364)."""
-    with pytest.raises(
-        pytest.fail.Exception,
-        match=r"Marks cannot be applied to fixtures",
-    ):
-
-        @pytest.fixture
-        @pytest.mark.parametrize("example", ["hello"])
-        @pytest.mark.usefixtures("tmp_path")
-        def foo():
-            raise NotImplementedError()
-
-
-def test_fixture_disallow_marks_on_fixtures() -> None:
-    """Test that applying a mark to a fixture errors (#3364)."""
-    with pytest.raises(
-        pytest.fail.Exception,
-        match=r"Marks cannot be applied to fixtures",
-    ):
-
-        @pytest.mark.parametrize("example", ["hello"])
-        @pytest.mark.usefixtures("tmp_path")
-        @pytest.fixture
-        def foo():
-            raise NotImplementedError()
-
-
-def test_fixture_disallowed_between_marks() -> None:
-    """Test that applying a mark to a fixture errors (#3364)."""
-    with pytest.raises(
-        pytest.fail.Exception,
-        match=r"Marks cannot be applied to fixtures",
-    ):
-
-        @pytest.mark.parametrize("example", ["hello"])
-        @pytest.fixture
-        @pytest.mark.usefixtures("tmp_path")
-        def foo():
-            raise NotImplementedError()
-
-
-def test_module_getattr_without_attributeerror(pytester: Pytester) -> None:
-    """
-    Test that a helpful warning is emitted when a module-level
-    __getattr__ returns None instead of raising AttributeError.
-
-    Regression test for https://github.com/pytest-dev/pytest/issues/8265
-    """
-    pytester.makepyfile(
-        """
-        def __getattr__(key):
-            # Bug: should raise AttributeError, but returns None
-            return None
-
-        def test_something():
-            assert True
-        """
-    )
-    result = pytester.runpytest("-W", "always::pytest.PytestCollectionWarning")
-    result.stdout.fnmatch_lines(
-        [
-            "*PytestCollectionWarning*__getattr__*returns None*AttributeError*",
-        ]
-    )
-    # The module is buggy (__getattr__ returns None for all attributes),
-    # so no tests are collected, but pytest should NOT crash with a TypeError.
-    assert result.ret != ExitCode.INTERNAL_ERROR

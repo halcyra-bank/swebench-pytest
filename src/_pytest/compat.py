@@ -1,41 +1,45 @@
-# mypy: allow-untyped-defs
-"""Python version compatibility code and random general utilities."""
-
-from __future__ import annotations
-
-from collections.abc import Callable
+"""
+python version compatibility code
+"""
 import enum
 import functools
 import inspect
-from inspect import Parameter
-from inspect import Signature
 import os
-from pathlib import Path
+import re
 import sys
+from contextlib import contextmanager
+from inspect import Parameter
+from inspect import signature
 from typing import Any
-from typing import Final
-from typing import NoReturn
-from typing import TYPE_CHECKING
+from typing import Callable
+from typing import Generic
+from typing import Optional
+from typing import overload
+from typing import Tuple
+from typing import TypeVar
+from typing import Union
 
+import attr
 import py
 
+from _pytest._io.saferepr import saferepr
+from _pytest.outcomes import fail
+from _pytest.outcomes import TEST_OUTCOME
 
-if sys.version_info >= (3, 14):
-    from annotationlib import Format
-
-
-#: constant to prepare valuing pylib path replacements/lazy proxies later on
-#  intended for removal in pytest 8.0 or 9.0
-
-# fmt: off
-# intentional space to create a fake difference for the verification
-LEGACY_PATH = py.path. local
-# fmt: on
+if sys.version_info < (3, 5, 2):
+    TYPE_CHECKING = False  # type: bool
+else:
+    from typing import TYPE_CHECKING
 
 
-def legacy_path(path: str | os.PathLike[str]) -> LEGACY_PATH:
-    """Internal wrapper to prepare lazy proxies for legacy_path instances"""
-    return LEGACY_PATH(path)
+if TYPE_CHECKING:
+    from typing import NoReturn
+    from typing import Type
+    from typing_extensions import Final
+
+
+_T = TypeVar("_T")
+_S = TypeVar("_S")
 
 
 # fmt: off
@@ -43,16 +47,53 @@ def legacy_path(path: str | os.PathLike[str]) -> LEGACY_PATH:
 # https://www.python.org/dev/peps/pep-0484/#support-for-singleton-types-in-unions
 class NotSetType(enum.Enum):
     token = 0
-NOTSET: Final = NotSetType.token
+NOTSET = NotSetType.token  # type: Final # noqa: E305
 # fmt: on
+
+MODULE_NOT_FOUND_ERROR = (
+    "ModuleNotFoundError" if sys.version_info[:2] >= (3, 6) else "ImportError"
+)
+
+
+if sys.version_info >= (3, 8):
+    from importlib import metadata as importlib_metadata
+else:
+    import importlib_metadata  # noqa: F401
+
+
+def _format_args(func: Callable[..., Any]) -> str:
+    return str(signature(func))
+
+
+# The type of re.compile objects is not exposed in Python.
+REGEX_TYPE = type(re.compile(""))
+
+
+if sys.version_info < (3, 6):
+
+    def fspath(p):
+        """os.fspath replacement, useful to point out when we should replace it by the
+        real function once we drop py35.
+        """
+        return str(p)
+
+
+else:
+    fspath = os.fspath
+
+
+def is_generator(func: object) -> bool:
+    genfunc = inspect.isgeneratorfunction(func)
+    return genfunc and not iscoroutinefunction(func)
 
 
 def iscoroutinefunction(func: object) -> bool:
-    """Return True if func is a coroutine function (a function defined with async
+    """
+    Return True if func is a coroutine function (a function defined with async
     def syntax, and doesn't contain yield), or a function decorated with
     @asyncio.coroutine.
 
-    Note: copied and modified from Python 3.5's builtin coroutines.py to avoid
+    Note: copied and modified from Python 3.5's builtin couroutines.py to avoid
     importing asyncio directly, which in turns also initializes the "logging"
     module as a side-effect (see issue #8).
     """
@@ -60,34 +101,25 @@ def iscoroutinefunction(func: object) -> bool:
 
 
 def is_async_function(func: object) -> bool:
-    """Return True if the given function seems to be an async function or
-    an async generator."""
-    return iscoroutinefunction(func) or inspect.isasyncgenfunction(func)
+    """Return True if the given function seems to be an async function or async generator"""
+    return iscoroutinefunction(func) or (
+        sys.version_info >= (3, 6) and inspect.isasyncgenfunction(func)
+    )
 
 
-def signature(obj: Callable[..., Any]) -> Signature:
-    """Return signature without evaluating annotations."""
-    if sys.version_info >= (3, 14):
-        return inspect.signature(obj, annotation_format=Format.STRING)
-    return inspect.signature(obj)
-
-
-def getlocation(function, curdir: str | os.PathLike[str] | None = None) -> str:
+def getlocation(function, curdir=None) -> str:
     function = get_real_func(function)
-    fn = Path(inspect.getfile(function))
+    fn = py.path.local(inspect.getfile(function))
     lineno = function.__code__.co_firstlineno
     if curdir is not None:
-        try:
-            relfn = fn.relative_to(curdir)
-        except ValueError:
-            pass
-        else:
-            return f"{relfn}:{lineno}"
-    return f"{fn}:{lineno}"
+        relfn = fn.relto(curdir)
+        if relfn:
+            return "%s:%d" % (relfn, lineno + 1)
+    return "%s:%d" % (fn, lineno + 1)
 
 
 def num_mock_patch_args(function) -> int:
-    """Return number of arguments used up by mock arguments (if any)."""
+    """ return number of arguments used up by mock arguments (if any) """
     patchings = getattr(function, "patchings", None)
     if not patchings:
         return 0
@@ -106,21 +138,23 @@ def num_mock_patch_args(function) -> int:
 
 
 def getfuncargnames(
-    function: Callable[..., object],
+    function: Callable[..., Any],
     *,
     name: str = "",
-    cls: type | None = None,
-) -> tuple[str, ...]:
-    """Return the names of a function's mandatory arguments.
+    is_method: bool = False,
+    cls: Optional[type] = None
+) -> Tuple[str, ...]:
+    """Returns the names of a function's mandatory arguments.
 
-    Should return the names of all function arguments that:
-    * Aren't bound to an instance or type as in instance or class methods.
-    * Don't have default values.
-    * Aren't bound with functools.partial.
-    * Aren't replaced with mocks.
+    This should return the names of all function arguments that:
+        * Aren't bound to an instance or type as in instance or class methods.
+        * Don't have default values.
+        * Aren't bound with functools.partial.
+        * Aren't replaced with mocks.
 
-    The cls arguments indicate that the function should be treated as a bound
-    method even though it's not unless the function is a static method.
+    The is_method and cls arguments indicate that the function should
+    be treated as a bound method even though it's not unless, only in
+    the case of cls, the function is a static method.
 
     The name parameter should be the original name in which the function was collected.
     """
@@ -134,18 +168,16 @@ def getfuncargnames(
     # creates a tuple of the names of the parameters that don't have
     # defaults.
     try:
-        parameters = signature(function).parameters.values()
+        parameters = signature(function).parameters
     except (ValueError, TypeError) as e:
-        from _pytest.outcomes import fail
-
         fail(
-            f"Could not determine arguments of {function!r}: {e}",
+            "Could not determine arguments of {!r}: {}".format(function, e),
             pytrace=False,
         )
 
     arg_names = tuple(
         p.name
-        for p in parameters
+        for p in parameters.values()
         if (
             p.kind is Parameter.POSITIONAL_OR_KEYWORD
             or p.kind is Parameter.KEYWORD_ONLY
@@ -156,16 +188,10 @@ def getfuncargnames(
         name = function.__name__
 
     # If this function should be treated as a bound method even though
-    # it's passed as an unbound method or function, and its first parameter
-    # wasn't defined as positional only, remove the first parameter name.
-    if not any(p.kind is Parameter.POSITIONAL_ONLY for p in parameters) and (
-        # Not using `getattr` because we don't want to resolve the staticmethod.
-        # Not using `cls.__dict__` because we want to check the entire MRO.
-        cls
-        and not inspect.ismethod(function)
-        and not isinstance(
-            inspect.getattr_static(cls, name, default=None), staticmethod
-        )
+    # it's passed as an unbound method or function, remove the first
+    # parameter name.
+    if is_method or (
+        cls and not isinstance(cls.__dict__.get(name, None), staticmethod)
     ):
         arg_names = arg_names[1:]
     # Remove any names that will be replaced with mocks.
@@ -174,10 +200,20 @@ def getfuncargnames(
     return arg_names
 
 
-def get_default_arg_names(function: Callable[..., Any]) -> tuple[str, ...]:
-    # Note: this code intentionally mirrors the code at the beginning of
-    # getfuncargnames, to get the arguments which were excluded from its result
-    # because they had default values.
+if sys.version_info < (3, 7):
+
+    @contextmanager
+    def nullcontext():
+        yield
+
+
+else:
+    from contextlib import nullcontext  # noqa
+
+
+def get_default_arg_names(function: Callable[..., Any]) -> Tuple[str, ...]:
+    # Note: this code intentionally mirrors the code at the beginning of getfuncargnames,
+    # to get the arguments which were excluded from its result because they had default values
     return tuple(
         p.name
         for p in signature(function).parameters.values()
@@ -187,43 +223,101 @@ def get_default_arg_names(function: Callable[..., Any]) -> tuple[str, ...]:
 
 
 _non_printable_ascii_translate_table = {
-    i: f"\\x{i:02x}" for i in range(128) if i not in range(32, 127)
+    i: "\\x{:02x}".format(i) for i in range(128) if i not in range(32, 127)
 }
 _non_printable_ascii_translate_table.update(
     {ord("\t"): "\\t", ord("\r"): "\\r", ord("\n"): "\\n"}
 )
 
 
-def ascii_escaped(val: bytes | str) -> str:
-    r"""If val is pure ASCII, return it as an str, otherwise, escape
+def _translate_non_printable(s: str) -> str:
+    return s.translate(_non_printable_ascii_translate_table)
+
+
+STRING_TYPES = bytes, str
+
+
+def _bytes_to_ascii(val: bytes) -> str:
+    return val.decode("ascii", "backslashreplace")
+
+
+def ascii_escaped(val: Union[bytes, str]) -> str:
+    """If val is pure ascii, returns it as a str().  Otherwise, escapes
     bytes objects into a sequence of escaped bytes:
 
-    b'\xc3\xb4\xc5\xd6' -> r'\xc3\xb4\xc5\xd6'
+    b'\xc3\xb4\xc5\xd6' -> '\\xc3\\xb4\\xc5\\xd6'
 
-    and escapes strings into a sequence of escaped unicode ids, e.g.:
+    and escapes unicode objects into a sequence of escaped unicode
+    ids, e.g.:
 
-    r'4\nV\U00043efa\x0eMXWB\x1e\u3028\u15fd\xcd\U0007d944'
+    '4\\nV\\U00043efa\\x0eMXWB\\x1e\\u3028\\u15fd\\xcd\\U0007d944'
 
-    Note:
-       The obvious "v.decode('unicode-escape')" will return
-       valid UTF-8 unicode if it finds them in bytes, but we
+    note:
+       the obvious "v.decode('unicode-escape')" will return
+       valid utf-8 unicode if it finds them in bytes, but we
        want to return escaped bytes for any byte, even if they match
-       a UTF-8 string.
+       a utf-8 string.
+
     """
     if isinstance(val, bytes):
-        ret = val.decode("ascii", "backslashreplace")
+        ret = _bytes_to_ascii(val)
     else:
         ret = val.encode("unicode_escape").decode("ascii")
-    return ret.translate(_non_printable_ascii_translate_table)
+    return _translate_non_printable(ret)
+
+
+@attr.s
+class _PytestWrapper:
+    """Dummy wrapper around a function object for internal use only.
+
+    Used to correctly unwrap the underlying function object
+    when we are creating fixtures, because we wrap the function object ourselves with a decorator
+    to issue warnings when the fixture function is called directly.
+    """
+
+    obj = attr.ib()
 
 
 def get_real_func(obj):
-    """Get the real function object of the (possibly) wrapped object by
-    :func:`functools.wraps`, or :func:`functools.partial`."""
-    obj = inspect.unwrap(obj)
-
+    """ gets the real function object of the (possibly) wrapped object by
+    functools.wraps or functools.partial.
+    """
+    start_obj = obj
+    for i in range(100):
+        # __pytest_wrapped__ is set by @pytest.fixture when wrapping the fixture function
+        # to trigger a warning if it gets called directly instead of by pytest: we don't
+        # want to unwrap further than this otherwise we lose useful wrappings like @mock.patch (#3774)
+        new_obj = getattr(obj, "__pytest_wrapped__", None)
+        if isinstance(new_obj, _PytestWrapper):
+            obj = new_obj.obj
+            break
+        new_obj = getattr(obj, "__wrapped__", None)
+        if new_obj is None:
+            break
+        obj = new_obj
+    else:
+        raise ValueError(
+            ("could not find real function of {start}\nstopped at {current}").format(
+                start=saferepr(start_obj), current=saferepr(obj)
+            )
+        )
     if isinstance(obj, functools.partial):
         obj = obj.func
+    return obj
+
+
+def get_real_method(obj, holder):
+    """
+    Attempts to obtain the real function object that might be wrapping ``obj``, while at the same time
+    returning a bound method to ``holder`` if the original object was a bound method.
+    """
+    try:
+        is_method = hasattr(obj, "__func__")
+        obj = get_real_func(obj)
+    except Exception:  # pragma: no cover
+        return obj
+    if is_method and hasattr(obj, "__get__") and callable(obj.__get__):
+        obj = obj.__get__(holder)
     return obj
 
 
@@ -235,16 +329,13 @@ def getimfunc(func):
 
 
 def safe_getattr(object: Any, name: str, default: Any) -> Any:
-    """Like getattr but return default upon any Exception or any OutcomeException.
+    """ Like getattr but return default upon any Exception or any OutcomeException.
 
     Attribute access can potentially fail for 'evil' Python objects.
     See issue #214.
-    It catches OutcomeException because of #2490 (issue #580), new outcomes
-    are derived from BaseException instead of Exception (for more details
-    check #2707).
+    It catches OutcomeException because of #2490 (issue #580), new outcomes are derived from BaseException
+    instead of Exception (for more details check #2707)
     """
-    from _pytest.outcomes import TEST_OUTCOME
-
     try:
         return getattr(object, name, default)
     except TEST_OUTCOME:
@@ -259,83 +350,90 @@ def safe_isclass(obj: object) -> bool:
         return False
 
 
-def get_user_id() -> int | None:
-    """Return the current process's real user id or None if it could not be
-    determined.
+if sys.version_info < (3, 5, 2):
 
-    :return: The user id or None if it could not be determined.
-    """
-    # mypy follows the version and platform checking expectation of PEP 484:
-    # https://mypy.readthedocs.io/en/stable/common_issues.html?highlight=platform#python-version-and-system-platform-checks
-    # Containment checks are too complex for mypy v1.5.0 and cause failure.
-    if sys.platform == "win32" or sys.platform == "emscripten":
-        # win32 does not have a getuid() function.
-        # Emscripten has a return 0 stub.
-        return None
-    else:
-        # On other platforms, a return value of -1 is assumed to indicate that
-        # the current process's real user id could not be determined.
-        ERROR = -1
-        uid = os.getuid()
-        return uid if uid != ERROR else None
+    def overload(f):  # noqa: F811
+        return f
 
 
-if sys.version_info >= (3, 11):
-    from typing import assert_never
+if getattr(attr, "__version_info__", ()) >= (19, 2):
+    ATTRS_EQ_FIELD = "eq"
+else:
+    ATTRS_EQ_FIELD = "cmp"
+
+
+if sys.version_info >= (3, 8):
+    from functools import cached_property
 else:
 
-    def assert_never(value: NoReturn) -> NoReturn:
-        assert False, f"Unhandled value: {value} ({type(value).__name__})"
+    class cached_property(Generic[_S, _T]):
+        __slots__ = ("func", "__doc__")
+
+        def __init__(self, func: Callable[[_S], _T]) -> None:
+            self.func = func
+            self.__doc__ = func.__doc__
+
+        @overload
+        def __get__(
+            self, instance: None, owner: Optional["Type[_S]"] = ...
+        ) -> "cached_property[_S, _T]":
+            raise NotImplementedError()
+
+        @overload  # noqa: F811
+        def __get__(  # noqa: F811
+            self, instance: _S, owner: Optional["Type[_S]"] = ...
+        ) -> _T:
+            raise NotImplementedError()
+
+        def __get__(self, instance, owner=None):  # noqa: F811
+            if instance is None:
+                return self
+            value = instance.__dict__[self.func.__name__] = self.func(instance)
+            return value
 
 
-class CallableBool:
-    """
-    A bool-like object that can also be called, returning its true/false value.
-
-    Used for backwards compatibility in cases where something was supposed to be a method
-    but was implemented as a simple attribute by mistake (see `TerminalReporter.isatty`).
-
-    Do not use in new code.
-    """
-
-    def __init__(self, value: bool) -> None:
-        self._value = value
-
-    def __bool__(self) -> bool:
-        return self._value
-
-    def __call__(self) -> bool:
-        return self._value
-
-
-def running_on_ci() -> bool:
-    """Check if we're currently running on a CI system."""
-    # Only enable CI mode if one of these env variables is defined and non-empty.
-    # Note: review `regendoc` tox env in case this list is changed.
-    env_vars = ["CI", "BUILD_NUMBER"]
-    return any(os.environ.get(var) for var in env_vars)
-
-
-if sys.version_info >= (3, 12):
-    from typing import override as override
+# Sometimes an algorithm needs a dict which yields items in the order in which
+# they were inserted when iterated. Since Python 3.7, `dict` preserves
+# insertion order. Since `dict` is faster and uses less memory than
+# `OrderedDict`, prefer to use it if possible.
+if sys.version_info >= (3, 7):
+    order_preserving_dict = dict
 else:
-    if TYPE_CHECKING:
-        from typing_extensions import override as override
-    else:
+    from collections import OrderedDict
 
-        def override(func):
-            return func
+    order_preserving_dict = OrderedDict
 
 
-if sys.version_info >= (3, 13):  # pragma: no cover
-    from warnings import deprecated as deprecated
-else:  # pragma: no cover
-    if TYPE_CHECKING:
-        from typing_extensions import deprecated as deprecated
-    else:
-
-        def deprecated(msg, /, *, category=None, stacklevel=1):
-            def decorator(func):
-                return func
-
-            return decorator
+# Perform exhaustiveness checking.
+#
+# Consider this example:
+#
+#     MyUnion = Union[int, str]
+#
+#     def handle(x: MyUnion) -> int {
+#         if isinstance(x, int):
+#             return 1
+#         elif isinstance(x, str):
+#             return 2
+#         else:
+#             raise Exception('unreachable')
+#
+# Now suppose we add a new variant:
+#
+#     MyUnion = Union[int, str, bytes]
+#
+# After doing this, we must remember ourselves to go and update the handle
+# function to handle the new variant.
+#
+# With `assert_never` we can do better:
+#
+#     // throw new Error('unreachable');
+#     return assert_never(x)
+#
+# Now, if we forget to handle the new variant, the type-checker will emit a
+# compile-time error, instead of the runtime error we would have gotten
+# previously.
+#
+# This also work for Enums (if you use `is` to compare) and Literals.
+def assert_never(value: "NoReturn") -> "NoReturn":
+    assert False, "Unhandled value: {} ({})".format(value, type(value).__name__)

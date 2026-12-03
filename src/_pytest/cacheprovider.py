@@ -1,42 +1,40 @@
-# mypy: allow-untyped-defs
-"""Implementation of the cache provider."""
+"""
+merged implementation of the cache provider
 
-# This plugin was not named "cache" to avoid conflicts with the external
-# pytest-cache version.
-from __future__ import annotations
-
-from collections.abc import Generator
-from collections.abc import Iterable
-import dataclasses
-import errno
+the name cache was not chosen to ensure pluggy automatically
+ignores the external pytest-cache
+"""
 import json
 import os
-from pathlib import Path
-import shutil
-import tempfile
-from typing import final
+from typing import Dict
+from typing import Generator
+from typing import Iterable
+from typing import List
+from typing import Optional
+from typing import Set
+from typing import Union
 
+import attr
+import py
+
+import pytest
+from .pathlib import Path
 from .pathlib import resolve_from_str
 from .pathlib import rm_rf
 from .reports import CollectReport
 from _pytest import nodes
 from _pytest._io import TerminalWriter
+from _pytest.compat import order_preserving_dict
 from _pytest.config import Config
 from _pytest.config import ExitCode
-from _pytest.config import hookimpl
 from _pytest.config.argparsing import Parser
-from _pytest.deprecated import check_ispytest
-from _pytest.fixtures import fixture
 from _pytest.fixtures import FixtureRequest
 from _pytest.main import Session
-from _pytest.nodeid import NodeId
-from _pytest.nodes import Directory
-from _pytest.nodes import File
+from _pytest.python import Module
 from _pytest.reports import TestReport
 
 
-CACHEDIR_FILES: dict[str, bytes] = {
-    "README.md": b"""\
+README_CONTENT = """\
 # pytest cache directory #
 
 This directory contains data from the pytest's cache plugin,
@@ -44,111 +42,49 @@ which provides the `--lf` and `--ff` options, as well as the `cache` fixture.
 
 **Do not** commit this to version control.
 
-See [the docs](https://docs.pytest.org/en/stable/how-to/cache.html) for more information.
-""",
-    ".gitignore": b"# Created by pytest automatically.\n*\n",
-    "CACHEDIR.TAG": b"""\
+See [the docs](https://docs.pytest.org/en/stable/cache.html) for more information.
+"""
+
+CACHEDIR_TAG_CONTENT = b"""\
 Signature: 8a477f597d28d172789f06886806bc55
 # This file is a cache directory tag created by pytest.
 # For information about cache directory tags, see:
-#	https://bford.info/cachedir/spec.html
-""",
-}
+#	http://www.bford.info/cachedir/spec.html
+"""
 
 
-def _make_cachedir(target: Path) -> None:
-    """Create the pytest cache directory atomically with supporting files.
-
-    Creates a temporary directory with README.md, .gitignore, and CACHEDIR.TAG,
-    then atomically renames it to the target location. If another process wins
-    the race, the temporary directory is cleaned up.
-    """
-    target.parent.mkdir(parents=True, exist_ok=True)
-    path = Path(tempfile.mkdtemp(prefix="pytest-cache-files-", dir=target.parent))
-    try:
-        # Reset permissions to the default, see #12308.
-        # Note: there's no way to get the current umask atomically, eek.
-        umask = os.umask(0o022)
-        os.umask(umask)
-        path.chmod(0o777 - umask)
-
-        for name, content in CACHEDIR_FILES.items():
-            path.joinpath(name).write_bytes(content)
-
-        path.rename(target)
-    except OSError as e:
-        # If 2 concurrent pytests both race to the rename, the loser
-        # gets "Directory not empty" from the rename. In this case,
-        # everything is handled so just continue after cleanup.
-        # On Windows, the error is a FileExistsError which translates to EEXIST.
-        if e.errno not in (errno.ENOTEMPTY, errno.EEXIST):
-            raise
-    finally:
-        shutil.rmtree(path, ignore_errors=True)
-
-
-@final
-@dataclasses.dataclass
+@attr.s
 class Cache:
-    """Instance of the `cache` fixture."""
+    _cachedir = attr.ib(type=Path, repr=False)
+    _config = attr.ib(type=Config, repr=False)
 
-    _cachedir: Path = dataclasses.field(repr=False)
-    _config: Config = dataclasses.field(repr=False)
-
-    # Sub-directory under cache-dir for directories created by `mkdir()`.
+    # sub-directory under cache-dir for directories created by "makedir"
     _CACHE_PREFIX_DIRS = "d"
 
-    # Sub-directory under cache-dir for values created by `set()`.
+    # sub-directory under cache-dir for values created by "set"
     _CACHE_PREFIX_VALUES = "v"
 
-    def __init__(
-        self, cachedir: Path, config: Config, *, _ispytest: bool = False
-    ) -> None:
-        check_ispytest(_ispytest)
-        self._cachedir = cachedir
-        self._config = config
-
     @classmethod
-    def for_config(cls, config: Config, *, _ispytest: bool = False) -> Cache:
-        """Create the Cache instance for a Config.
-
-        :meta private:
-        """
-        check_ispytest(_ispytest)
-        cachedir = cls.cache_dir_from_config(config, _ispytest=True)
+    def for_config(cls, config: Config) -> "Cache":
+        cachedir = cls.cache_dir_from_config(config)
         if config.getoption("cacheclear") and cachedir.is_dir():
-            cls.clear_cache(cachedir, _ispytest=True)
-        return cls(cachedir, config, _ispytest=True)
+            cls.clear_cache(cachedir)
+        return cls(cachedir, config)
 
     @classmethod
-    def clear_cache(cls, cachedir: Path, _ispytest: bool = False) -> None:
-        """Clear the sub-directories used to hold cached directories and values.
-
-        :meta private:
-        """
-        check_ispytest(_ispytest)
+    def clear_cache(cls, cachedir: Path) -> None:
+        """Clears the sub-directories used to hold cached directories and values."""
         for prefix in (cls._CACHE_PREFIX_DIRS, cls._CACHE_PREFIX_VALUES):
             d = cachedir / prefix
             if d.is_dir():
                 rm_rf(d)
 
     @staticmethod
-    def cache_dir_from_config(config: Config, *, _ispytest: bool = False) -> Path:
-        """Get the path to the cache directory for a Config.
+    def cache_dir_from_config(config: Config) -> Path:
+        return resolve_from_str(config.getini("cache_dir"), config.rootdir)
 
-        :meta private:
-        """
-        check_ispytest(_ispytest)
-        return resolve_from_str(config.getini("cache_dir"), config.rootpath)
-
-    def warn(self, fmt: str, *, _ispytest: bool = False, **args: object) -> None:
-        """Issue a cache warning.
-
-        :meta private:
-        """
-        check_ispytest(_ispytest)
+    def warn(self, fmt: str, **args: object) -> None:
         import warnings
-
         from _pytest.warning_types import PytestCacheWarning
 
         warnings.warn(
@@ -157,135 +93,116 @@ class Cache:
             stacklevel=3,
         )
 
-    def _mkdir(self, path: Path) -> None:
-        self._ensure_cache_dir_and_supporting_files()
-        path.mkdir(exist_ok=True, parents=True)
+    def makedir(self, name: str) -> py.path.local:
+        """ return a directory path object with the given name.  If the
+        directory does not yet exist, it will be created.  You can use it
+        to manage files likes e. g. store/retrieve database
+        dumps across test sessions.
 
-    @staticmethod
-    def _join_within(base: Path, name: str) -> Path:
-        """Join ``name`` onto ``base``, keeping the result inside ``base``.
-
-        ``joinpath()`` lets an absolute or drive-qualified ``name`` replace
-        ``base`` outright, and keeps ``..`` segments verbatim. Normalizing
-        lexically and re-checking containment rejects both, while still
-        allowing a ``..`` that cancels out within ``base``.
+        :param name: must be a string not containing a ``/`` separator.
+             Make sure the name contains your plugin or application
+             identifiers to prevent clashes with other cache users.
         """
-        path = Path(os.path.normpath(base.joinpath(name)))
-        if not path.is_relative_to(base):
-            raise ValueError(f"{name!r} is not allowed to escape the cache directory")
-        return path
-
-    def mkdir(self, name: str) -> Path:
-        """Return a directory path object with the given name.
-
-        If the directory does not yet exist, it will be created. You can use
-        it to manage files to e.g. store/retrieve database dumps across test
-        sessions.
-
-        .. versionadded:: 7.0
-
-        :param name:
-            Must be a string not containing a ``/`` separator.
-            Make sure the name contains your plugin or application
-            identifiers to prevent clashes with other cache users.
-        """
-        if len(Path(name).parts) > 1:
+        path = Path(name)
+        if len(path.parts) > 1:
             raise ValueError("name is not allowed to contain path separators")
-        res = self._join_within(self._cachedir / self._CACHE_PREFIX_DIRS, name)
-        self._mkdir(res)
-        return res
+        res = self._cachedir.joinpath(self._CACHE_PREFIX_DIRS, path)
+        res.mkdir(exist_ok=True, parents=True)
+        return py.path.local(res)
 
     def _getvaluepath(self, key: str) -> Path:
-        return self._join_within(self._cachedir / self._CACHE_PREFIX_VALUES, key)
+        return self._cachedir.joinpath(self._CACHE_PREFIX_VALUES, Path(key))
 
     def get(self, key: str, default):
-        """Return the cached value for the given key.
-
-        If no value was yet cached or the value cannot be read, the specified
+        """ return cached value for the given key.  If no value
+        was yet cached or the value cannot be read, the specified
         default is returned.
 
-        :param key:
-            Must be a ``/`` separated value that does not resolve outside
-            the cache directory. Usually the first
-            name is the name of your plugin or your application.
-        :param default:
-            The value to return in case of a cache-miss or invalid cache value.
+        :param key: must be a ``/`` separated value. Usually the first
+             name is the name of your plugin or your application.
+        :param default: must be provided in case of a cache-miss or
+             invalid cache values.
+
         """
         path = self._getvaluepath(key)
         try:
-            with path.open("r", encoding="UTF-8") as f:
+            with path.open("r") as f:
                 return json.load(f)
         except (ValueError, OSError):
             return default
 
     def set(self, key: str, value: object) -> None:
-        """Save value for the given key.
+        """ save value for the given key.
 
-        :param key:
-            Must be a ``/`` separated value that does not resolve outside
-            the cache directory. Usually the first
-            name is the name of your plugin or your application.
-        :param value:
-            Must be of any combination of basic python types,
-            including nested types like lists of dictionaries.
+        :param key: must be a ``/`` separated value. Usually the first
+             name is the name of your plugin or your application.
+        :param value: must be of any combination of basic
+               python types, including nested types
+               like e. g. lists of dictionaries.
         """
         path = self._getvaluepath(key)
         try:
-            self._mkdir(path.parent)
-        except OSError as exc:
-            self.warn(
-                f"could not create cache path {path}: {exc}",
-                _ispytest=True,
-            )
+            if path.parent.is_dir():
+                cache_dir_exists_already = True
+            else:
+                cache_dir_exists_already = self._cachedir.exists()
+                path.parent.mkdir(exist_ok=True, parents=True)
+        except OSError:
+            self.warn("could not create cache path {path}", path=path)
             return
-        data = json.dumps(value, ensure_ascii=False, indent=2)
+        if not cache_dir_exists_already:
+            self._ensure_supporting_files()
+        data = json.dumps(value, indent=2, sort_keys=True)
         try:
-            path.write_text(data, encoding="UTF-8")
-        except OSError as exc:
-            self.warn(
-                f"cache could not write path {path}: {exc}",
-                _ispytest=True,
-            )
+            f = path.open("w")
+        except OSError:
+            self.warn("cache could not write path {path}", path=path)
+        else:
+            with f:
+                f.write(data)
 
-    def _ensure_cache_dir_and_supporting_files(self) -> None:
-        """Create the cache dir and its supporting files."""
-        if not self._cachedir.is_dir():
-            _make_cachedir(self._cachedir)
+    def _ensure_supporting_files(self) -> None:
+        """Create supporting files in the cache dir that are not really part of the cache."""
+        readme_path = self._cachedir / "README.md"
+        readme_path.write_text(README_CONTENT)
+
+        gitignore_path = self._cachedir.joinpath(".gitignore")
+        msg = "# Created by pytest automatically.\n*\n"
+        gitignore_path.write_text(msg, encoding="UTF-8")
+
+        cachedir_tag_path = self._cachedir.joinpath("CACHEDIR.TAG")
+        cachedir_tag_path.write_bytes(CACHEDIR_TAG_CONTENT)
 
 
 class LFPluginCollWrapper:
-    def __init__(self, lfplugin: LFPlugin) -> None:
+    def __init__(self, lfplugin: "LFPlugin") -> None:
         self.lfplugin = lfplugin
         self._collected_at_least_one_failure = False
 
-    @hookimpl(wrapper=True)
-    def pytest_make_collect_report(
-        self, collector: nodes.Collector
-    ) -> Generator[None, CollectReport, CollectReport]:
-        res = yield
-        if isinstance(collector, Session | Directory):
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_make_collect_report(self, collector: nodes.Collector) -> Generator:
+        if isinstance(collector, Session):
+            out = yield
+            res = out.get_result()  # type: CollectReport
+
             # Sort any lf-paths to the beginning.
             lf_paths = self.lfplugin._last_failed_paths
-
-            # Use stable sort to prioritize last failed.
-            def sort_key(node: nodes.Item | nodes.Collector) -> bool:
-                return node.path in lf_paths
-
             res.result = sorted(
-                res.result,
-                key=sort_key,
-                reverse=True,
+                res.result, key=lambda x: 0 if Path(str(x.fspath)) in lf_paths else 1,
             )
+            return
 
-        elif isinstance(collector, File):
-            if collector.path in self.lfplugin._last_failed_paths:
+        elif isinstance(collector, Module):
+            if Path(str(collector.fspath)) in self.lfplugin._last_failed_paths:
+                out = yield
+                res = out.get_result()
                 result = res.result
                 lastfailed = self.lfplugin.lastfailed
 
                 # Only filter with known failures.
                 if not self._collected_at_least_one_failure:
-                    if not any(x.id in lastfailed for x in result):
-                        return res
+                    if not any(x.nodeid in lastfailed for x in result):
+                        return
                     self.lfplugin.config.pluginmanager.register(
                         LFPluginCollSkipfiles(self.lfplugin), "lfplugin-collskip"
                     )
@@ -295,46 +212,47 @@ class LFPluginCollWrapper:
                 result[:] = [
                     x
                     for x in result
-                    if x.id in lastfailed
+                    if x.nodeid in lastfailed
                     # Include any passed arguments (not trivial to filter).
-                    or session.isinitpath(x.path)
+                    or session.isinitpath(x.fspath)
                     # Keep all sub-collectors.
                     or isinstance(x, nodes.Collector)
                 ]
-
-        return res
+                return
+        yield
 
 
 class LFPluginCollSkipfiles:
-    def __init__(self, lfplugin: LFPlugin) -> None:
+    def __init__(self, lfplugin: "LFPlugin") -> None:
         self.lfplugin = lfplugin
 
-    @hookimpl
+    @pytest.hookimpl
     def pytest_make_collect_report(
         self, collector: nodes.Collector
-    ) -> CollectReport | None:
-        if isinstance(collector, File):
-            if collector.path not in self.lfplugin._last_failed_paths:
+    ) -> Optional[CollectReport]:
+        if isinstance(collector, Module):
+            if Path(str(collector.fspath)) not in self.lfplugin._last_failed_paths:
                 self.lfplugin._skipped_files += 1
 
-                return CollectReport(collector.id, "passed", longrepr=None, result=[])
+                return CollectReport(
+                    collector.nodeid, "passed", longrepr=None, result=[]
+                )
         return None
 
 
 class LFPlugin:
-    """Plugin which implements the --lf (run last-failing) option."""
+    """ Plugin which implements the --lf (run last-failing) option """
 
     def __init__(self, config: Config) -> None:
         self.config = config
         active_keys = "lf", "failedfirst"
         self.active = any(config.getoption(key) for key in active_keys)
         assert config.cache
-        self.lastfailed: dict[NodeId, bool] = {
-            NodeId.parse(k): v
-            for k, v in config.cache.get("cache/lastfailed", {}).items()
-        }
-        self._previously_failed_count: int | None = None
-        self._report_status: str | None = None
+        self.lastfailed = config.cache.get(
+            "cache/lastfailed", {}
+        )  # type: Dict[str, bool]
+        self._previously_failed_count = None  # type: Optional[int]
+        self._report_status = None  # type: Optional[str]
         self._skipped_files = 0  # count skipped files during collection due to --lf
 
         if config.getoption("lf"):
@@ -343,52 +261,46 @@ class LFPlugin:
                 LFPluginCollWrapper(self), "lfplugin-collwrapper"
             )
 
-    def get_last_failed_paths(self) -> set[Path]:
-        """Return a set with all Paths of the previously failed nodeids and
-        their parents."""
-        rootpath = self.config.rootpath
-        result = set()
-        for nodeid in self.lastfailed:
-            path = rootpath / nodeid.path
-            result.add(path)
-            result.update(path.parents)
+    def get_last_failed_paths(self) -> Set[Path]:
+        """Returns a set with all Paths()s of the previously failed nodeids."""
+        rootpath = Path(str(self.config.rootdir))
+        result = {rootpath / nodeid.split("::")[0] for nodeid in self.lastfailed}
         return {x for x in result if x.exists()}
 
-    def pytest_report_collectionfinish(self) -> str | None:
-        if self.active and self.config.get_verbosity() >= 0:
-            return f"run-last-failure: {self._report_status}"
+    def pytest_report_collectionfinish(self) -> Optional[str]:
+        if self.active and self.config.getoption("verbose") >= 0:
+            return "run-last-failure: %s" % self._report_status
         return None
 
     def pytest_runtest_logreport(self, report: TestReport) -> None:
         if (report.when == "call" and report.passed) or report.skipped:
-            self.lastfailed.pop(report.id, None)
+            self.lastfailed.pop(report.nodeid, None)
         elif report.failed:
-            self.lastfailed[report.id] = True
+            self.lastfailed[report.nodeid] = True
 
     def pytest_collectreport(self, report: CollectReport) -> None:
         passed = report.outcome in ("passed", "skipped")
         if passed:
-            report_id = report.id
-            if report_id in self.lastfailed:
-                self.lastfailed.pop(report_id)
-                self.lastfailed.update((item.id, True) for item in report.result)
+            if report.nodeid in self.lastfailed:
+                self.lastfailed.pop(report.nodeid)
+                self.lastfailed.update((item.nodeid, True) for item in report.result)
         else:
-            self.lastfailed[report.id] = True
+            self.lastfailed[report.nodeid] = True
 
-    @hookimpl(wrapper=True, tryfirst=True)
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
     def pytest_collection_modifyitems(
-        self, config: Config, items: list[nodes.Item]
-    ) -> Generator[None]:
-        res = yield
+        self, config: Config, items: List[nodes.Item]
+    ) -> Generator[None, None, None]:
+        yield
 
         if not self.active:
-            return res
+            return
 
         if self.lastfailed:
             previously_failed = []
             previously_passed = []
             for item in items:
-                if item.id in self.lastfailed:
+                if item.nodeid in self.lastfailed:
                     previously_failed.append(item)
                 else:
                     previously_passed.append(item)
@@ -397,8 +309,8 @@ class LFPlugin:
             if not previously_failed:
                 # Running a subset of all tests with recorded failures
                 # only outside of it.
-                self._report_status = (
-                    f"{len(self.lastfailed)} known failures not in selected tests"
+                self._report_status = "%d known failures not in selected tests" % (
+                    len(self.lastfailed),
                 )
             else:
                 if self.config.getoption("lf"):
@@ -409,13 +321,15 @@ class LFPlugin:
 
                 noun = "failure" if self._previously_failed_count == 1 else "failures"
                 suffix = " first" if self.config.getoption("failedfirst") else ""
-                self._report_status = (
-                    f"rerun previous {self._previously_failed_count} {noun}{suffix}"
+                self._report_status = "rerun previous {count} {noun}{suffix}".format(
+                    count=self._previously_failed_count, suffix=suffix, noun=noun
                 )
 
             if self._skipped_files > 0:
                 files_noun = "file" if self._skipped_files == 1 else "files"
-                self._report_status += f" (skipped {self._skipped_files} {files_noun})"
+                self._report_status += " (skipped {files} {files_noun})".format(
+                    files=self._skipped_files, files_noun=files_noun
+                )
         else:
             self._report_status = "no previously failed tests, "
             if self.config.getoption("last_failed_no_failures") == "none":
@@ -425,55 +339,50 @@ class LFPlugin:
             else:
                 self._report_status += "not deselecting items."
 
-        return res
-
     def pytest_sessionfinish(self, session: Session) -> None:
         config = self.config
         if config.getoption("cacheshow") or hasattr(config, "workerinput"):
             return
 
         assert config.cache is not None
-        current_lastfailed = {str(k): v for k, v in self.lastfailed.items()}
         saved_lastfailed = config.cache.get("cache/lastfailed", {})
-        if saved_lastfailed != current_lastfailed:
-            config.cache.set("cache/lastfailed", current_lastfailed)
+        if saved_lastfailed != self.lastfailed:
+            config.cache.set("cache/lastfailed", self.lastfailed)
 
 
 class NFPlugin:
-    """Plugin which implements the --nf (run new-first) option."""
+    """ Plugin which implements the --nf (run new-first) option """
 
     def __init__(self, config: Config) -> None:
         self.config = config
         self.active = config.option.newfirst
         assert config.cache is not None
-        self.cached_nodeids: set[NodeId] = {
-            NodeId.parse(s) for s in config.cache.get("cache/nodeids", [])
-        }
+        self.cached_nodeids = set(config.cache.get("cache/nodeids", []))
 
-    @hookimpl(wrapper=True, tryfirst=True)
-    def pytest_collection_modifyitems(self, items: list[nodes.Item]) -> Generator[None]:
-        res = yield
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+    def pytest_collection_modifyitems(
+        self, items: List[nodes.Item]
+    ) -> Generator[None, None, None]:
+        yield
 
         if self.active:
-            new_items: dict[NodeId, nodes.Item] = {}
-            other_items: dict[NodeId, nodes.Item] = {}
+            new_items = order_preserving_dict()  # type: Dict[str, nodes.Item]
+            other_items = order_preserving_dict()  # type: Dict[str, nodes.Item]
             for item in items:
-                if item.id not in self.cached_nodeids:
-                    new_items[item.id] = item
+                if item.nodeid not in self.cached_nodeids:
+                    new_items[item.nodeid] = item
                 else:
-                    other_items[item.id] = item
+                    other_items[item.nodeid] = item
 
             items[:] = self._get_increasing_order(
                 new_items.values()
             ) + self._get_increasing_order(other_items.values())
             self.cached_nodeids.update(new_items)
         else:
-            self.cached_nodeids.update(item.id for item in items)
+            self.cached_nodeids.update(item.nodeid for item in items)
 
-        return res
-
-    def _get_increasing_order(self, items: Iterable[nodes.Item]) -> list[nodes.Item]:
-        return sorted(items, key=lambda item: item.path.stat().st_mtime, reverse=True)
+    def _get_increasing_order(self, items: Iterable[nodes.Item]) -> List[nodes.Item]:
+        return sorted(items, key=lambda item: item.fspath.mtime(), reverse=True)
 
     def pytest_sessionfinish(self) -> None:
         config = self.config
@@ -484,28 +393,25 @@ class NFPlugin:
             return
 
         assert config.cache is not None
-        config.cache.set("cache/nodeids", sorted(str(n) for n in self.cached_nodeids))
+        config.cache.set("cache/nodeids", sorted(self.cached_nodeids))
 
 
 def pytest_addoption(parser: Parser) -> None:
-    """Add command-line options for cache functionality.
-
-    :param parser: Parser object to add command-line options to.
-    """
     group = parser.getgroup("general")
     group.addoption(
         "--lf",
         "--last-failed",
         action="store_true",
         dest="lf",
-        help="Rerun only the tests that failed at the last run (or all if none failed)",
+        help="rerun only the tests that failed "
+        "at the last run (or all if none failed)",
     )
     group.addoption(
         "--ff",
         "--failed-first",
         action="store_true",
         dest="failedfirst",
-        help="Run all tests, but run the last failures first. "
+        help="run all tests, but run the last failures first.\n"
         "This may re-order tests and thus lead to "
         "repeated fixture setup/teardown.",
     )
@@ -514,7 +420,7 @@ def pytest_addoption(parser: Parser) -> None:
         "--new-first",
         action="store_true",
         dest="newfirst",
-        help="Run tests from new files first, then the rest of the tests "
+        help="run tests from new files first, then the rest of the tests "
         "sorted by file mtime",
     )
     group.addoption(
@@ -523,7 +429,7 @@ def pytest_addoption(parser: Parser) -> None:
         nargs="?",
         dest="cacheshow",
         help=(
-            "Show cache contents, don't perform collection or tests. "
+            "show cache contents, don't perform collection or tests. "
             "Optional argument: glob (default: '*')."
         ),
     )
@@ -531,12 +437,12 @@ def pytest_addoption(parser: Parser) -> None:
         "--cache-clear",
         action="store_true",
         dest="cacheclear",
-        help="Remove all cache contents at start of test run",
+        help="remove all cache contents at start of test run.",
     )
     cache_dir_default = ".pytest_cache"
     if "TOX_ENV_DIR" in os.environ:
         cache_dir_default = os.path.join(os.environ["TOX_ENV_DIR"], cache_dir_default)
-    parser.addini("cache_dir", default=cache_dir_default, help="Cache directory path")
+    parser.addini("cache_dir", default=cache_dir_default, help="cache directory path.")
     group.addoption(
         "--lfnf",
         "--last-failed-no-failures",
@@ -544,44 +450,34 @@ def pytest_addoption(parser: Parser) -> None:
         dest="last_failed_no_failures",
         choices=("all", "none"),
         default="all",
-        help="With ``--lf``, determines whether to execute tests when there "
-        "are no previously (known) failures or when no "
-        "cached ``lastfailed`` data was found. "
-        "``all`` (the default) runs the full test suite again. "
-        "``none`` just emits a message about no known failures and exits successfully.",
+        help="which tests to run with no previously (known) failures.",
     )
 
 
-def pytest_cmdline_main(config: Config) -> int | ExitCode | None:
-    if config.option.cacheshow and not config.option.help:
+def pytest_cmdline_main(config: Config) -> Optional[Union[int, ExitCode]]:
+    if config.option.cacheshow:
         from _pytest.main import wrap_session
 
         return wrap_session(config, cacheshow)
     return None
 
 
-@hookimpl(tryfirst=True)
+@pytest.hookimpl(tryfirst=True)
 def pytest_configure(config: Config) -> None:
-    """Configure cache system and register related plugins.
-
-    Creates the Cache instance and registers the last-failed (LFPlugin)
-    and new-first (NFPlugin) plugins with the plugin manager.
-
-    :param config: pytest configuration object.
-    """
-    config.cache = Cache.for_config(config, _ispytest=True)
+    config.cache = Cache.for_config(config)
     config.pluginmanager.register(LFPlugin(config), "lfplugin")
     config.pluginmanager.register(NFPlugin(config), "nfplugin")
 
 
-@fixture
+@pytest.fixture
 def cache(request: FixtureRequest) -> Cache:
-    """Return a cache object that can persist state between testing sessions.
+    """
+    Return a cache object that can persist state between testing sessions.
 
     cache.get(key, default)
     cache.set(key, value)
 
-    Keys must be ``/`` separated strings, where the first part is usually the
+    Keys must be a ``/`` separated value, where the first part is usually the
     name of your plugin or application to avoid clashes with other cache users.
 
     Values can be any object handled by the json stdlib module.
@@ -590,7 +486,7 @@ def cache(request: FixtureRequest) -> Cache:
     return request.config.cache
 
 
-def pytest_report_header(config: Config) -> str | None:
+def pytest_report_header(config: Config) -> Optional[str]:
     """Display cachedir with --cache-show and if non-default."""
     if config.option.verbose > 0 or config.getini("cache_dir") != ".pytest_cache":
         assert config.cache is not None
@@ -599,24 +495,14 @@ def pytest_report_header(config: Config) -> str | None:
         # starting with .., ../.. if sensible
 
         try:
-            displaypath = cachedir.relative_to(config.rootpath)
+            displaypath = cachedir.relative_to(str(config.rootdir))
         except ValueError:
             displaypath = cachedir
-        return f"cachedir: {displaypath}"
+        return "cachedir: {}".format(displaypath)
     return None
 
 
 def cacheshow(config: Config, session: Session) -> int:
-    """Display cache contents when --cache-show is used.
-
-    Shows cached values and directories matching the specified glob pattern
-    (default: '*'). Displays cache location, cached test results, and
-    any cached directories created by plugins.
-
-    :param config: pytest configuration object.
-    :param session: pytest session object.
-    :returns: Exit code (0 for success).
-    """
     from pprint import pformat
 
     assert config.cache is not None
@@ -631,33 +517,28 @@ def cacheshow(config: Config, session: Session) -> int:
     if glob is None:
         glob = "*"
 
-    def globfiles(base: Path) -> Iterable[Path]:
-        """Glob for files under `base`, discarding matches that escape it.
-
-        A glob may contain `..` segments, which `rglob()` happily follows.
-        """
-        for x in base.rglob(glob):
-            if x.is_file() and Path(os.path.normpath(x)).is_relative_to(base):
-                yield x
-
     dummy = object()
     basedir = config.cache._cachedir
     vdir = basedir / Cache._CACHE_PREFIX_VALUES
-    tw.sep("-", f"cache values for {glob!r}")
-    for valpath in sorted(globfiles(vdir)):
+    tw.sep("-", "cache values for %r" % glob)
+    for valpath in sorted(x for x in vdir.rglob(glob) if x.is_file()):
         key = str(valpath.relative_to(vdir))
         val = config.cache.get(key, dummy)
         if val is dummy:
-            tw.line(f"{key} contains unreadable content, will be ignored")
+            tw.line("%s contains unreadable content, will be ignored" % key)
         else:
-            tw.line(f"{key} contains:")
+            tw.line("%s contains:" % key)
             for line in pformat(val).splitlines():
                 tw.line("  " + line)
 
     ddir = basedir / Cache._CACHE_PREFIX_DIRS
     if ddir.is_dir():
-        tw.sep("-", f"cache directories for {glob!r}")
-        for p in sorted(globfiles(ddir)):
-            key = str(p.relative_to(basedir))
-            tw.line(f"{key} is a file of length {p.stat().st_size}")
+        contents = sorted(ddir.rglob(glob))
+        tw.sep("-", "cache directories for %r" % glob)
+        for p in contents:
+            # if p.check(dir=1):
+            #    print("%s/" % p.relto(basedir))
+            if p.is_file():
+                key = str(p.relative_to(basedir))
+                tw.line("{} is a file of length {:d}".format(key, p.stat().st_size))
     return 0

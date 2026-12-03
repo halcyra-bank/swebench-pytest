@@ -13,11 +13,12 @@ answers.
 
 For basic examples, see
 
-- :ref:`get-started` for basic introductory examples
+- :doc:`../getting-started` for basic introductory examples
 - :ref:`assert` for basic assertion examples
 - :ref:`Fixtures <fixtures>` for basic fixture/setup examples
 - :ref:`parametrize` for basic test function parametrization
-- :ref:`unittest` for basic unittest integration
+- :doc:`../unittest` for basic unittest integration
+- :doc:`../nose` for basic nosetests integration
 
 The following examples aim at various use cases you might encounter.
 
@@ -31,4 +32,3 @@ The following examples aim at various use cases you might encounter.
    special
    pythoncollection
    nonpython
-   customdirectory

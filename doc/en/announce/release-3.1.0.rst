@@ -3,7 +3,7 @@ pytest-3.1.0
 
 The pytest team is proud to announce the 3.1.0 release!
 
-pytest is a mature Python testing tool with more than 1600 tests
+pytest is a mature Python testing tool with more than a 1600 tests
 against itself, passing on many different interpreters and platforms.
 
 This release contains a bugs fixes and improvements, so users are encouraged
@@ -27,7 +27,7 @@ Thanks to all who contributed to this release, among them:
 * David Giese
 * David Szotten
 * Dmitri Pribysh
-* Freya Bruhin
+* Florian Bruhin
 * Florian Schulze
 * Floris Bruynooghe
 * John Towler

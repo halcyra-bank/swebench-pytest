@@ -76,43 +76,43 @@ order doesn't even matter. You probably want to think of your marks as a set her
 
 
 If you are unsure or have any questions, please consider opening
-:issue:`an issue <new>`.
+`an issue <https://github.com/pytest-dev/pytest/issues>`_.
 
 Related issues
 ~~~~~~~~~~~~~~
 
 Here is a non-exhaustive list of issues fixed by the new implementation:
 
-* Marks don't pick up nested classes (:issue:`199`).
+* Marks don't pick up nested classes (`#199 <https://github.com/pytest-dev/pytest/issues/199>`_).
 
-* Markers stain on all related classes (:issue:`568`).
+* Markers stain on all related classes (`#568 <https://github.com/pytest-dev/pytest/issues/568>`_).
 
-* Combining marks - args and kwargs calculation (:issue:`2897`).
+* Combining marks - args and kwargs calculation (`#2897 <https://github.com/pytest-dev/pytest/issues/2897>`_).
 
-* ``request.node.get_marker('name')`` returns ``None`` for markers applied in classes (:issue:`902`).
+* ``request.node.get_marker('name')`` returns ``None`` for markers applied in classes (`#902 <https://github.com/pytest-dev/pytest/issues/902>`_).
 
-* Marks applied in parametrize are stored as markdecorator (:issue:`2400`).
+* Marks applied in parametrize are stored as markdecorator (`#2400 <https://github.com/pytest-dev/pytest/issues/2400>`_).
 
-* Fix marker interaction in a backward incompatible way (:issue:`1670`).
+* Fix marker interaction in a backward incompatible way (`#1670 <https://github.com/pytest-dev/pytest/issues/1670>`_).
 
-* Refactor marks to get rid of the current "marks transfer" mechanism (:issue:`2363`).
+* Refactor marks to get rid of the current "marks transfer" mechanism (`#2363 <https://github.com/pytest-dev/pytest/issues/2363>`_).
 
-* Introduce FunctionDefinition node, use it in generate_tests (:issue:`2522`).
+* Introduce FunctionDefinition node, use it in generate_tests (`#2522 <https://github.com/pytest-dev/pytest/issues/2522>`_).
 
-* Remove named marker attributes and collect markers in items (:issue:`891`).
+* Remove named marker attributes and collect markers in items (`#891 <https://github.com/pytest-dev/pytest/issues/891>`_).
 
-* skipif mark from parametrize hides module level skipif mark (:issue:`1540`).
+* skipif mark from parametrize hides module level skipif mark (`#1540 <https://github.com/pytest-dev/pytest/issues/1540>`_).
 
-* skipif + parametrize not skipping tests (:issue:`1296`).
+* skipif + parametrize not skipping tests (`#1296 <https://github.com/pytest-dev/pytest/issues/1296>`_).
 
-* Marker transfer incompatible with inheritance (:issue:`535`).
+* Marker transfer incompatible with inheritance (`#535 <https://github.com/pytest-dev/pytest/issues/535>`_).
 
-More details can be found in the :pr:`original PR <3317>`.
+More details can be found in the `original PR <https://github.com/pytest-dev/pytest/pull/3317>`_.
 
 .. note::
 
     in a future major release of pytest we will introduce class based markers,
-    at which point markers will no longer be limited to instances of :py:class:`~pytest.Mark`.
+    at which point markers will no longer be limited to instances of :py:class:`Mark`.
 
 
 cache plugin integrated into the core
@@ -125,7 +125,6 @@ as a third party plugin named ``pytest-cache``.  The core plugin
 is compatible regarding command line options and API usage except that you
 can only store/receive data between test runs that is json-serializable.
 
-.. _historical funcargs and pytest.funcargs:
 
 funcargs and ``pytest_funcarg__``
 ---------------------------------
@@ -227,7 +226,8 @@ to use strings:
 
 
     @pytest.mark.skipif("sys.version_info >= (3,3)")
-    def test_function(): ...
+    def test_function():
+        ...
 
 During test function setup the skipif condition is evaluated by calling
 ``eval('sys.version_info >= (3,0)', namespace)``.  The namespace contains
@@ -261,26 +261,23 @@ configuration value which you might have added:
 .. code-block:: python
 
     @pytest.mark.skipif("not config.getvalue('db')")
-    def test_function(): ...
+    def test_function():
+        ...
 
-The equivalent with "boolean conditions" using ``request.config`` is:
+The equivalent with "boolean conditions" is:
 
 .. code-block:: python
 
-    @pytest.fixture(autouse=True)
-    def skip_if_no_db(request):
-        if not request.config.getoption("--db", default=False):
-            pytest.skip("--db was not specified")
-
-
+    @pytest.mark.skipif(not pytest.config.getvalue("db"), reason="--db was not specified")
     def test_function():
         pass
 
 .. note::
 
-    ``pytest.config`` was removed in pytest 5.0. Use ``request.config``
-    (via the ``request`` fixture) or the ``pytestconfig`` fixture instead.
-    See :ref:`pytest.config global deprecated` for details.
+    You cannot use ``pytest.config.getvalue()`` in code
+    imported before pytest's argument parsing takes place.  For example,
+    ``conftest.py`` files are imported before command line parsing and thus
+    ``config.getvalue()`` will not execute correctly.
 
 ``pytest.set_trace()``
 ----------------------
@@ -308,7 +305,7 @@ For more details see :ref:`breakpoints`.
 
 
 
-Access of ``Module``, ``Function``, ``Class``, ``Instance``, ``File`` and ``Item`` through ``Node`` instances has long
+Access of ``Module``, ``Function``, ``Class``, ``Instance``, ``File`` and ``Item`` through ``Node`` instances have long
 been documented as deprecated, but started to emit warnings from pytest ``3.9`` and onward.
 
 Users should just ``import pytest`` and access those objects using the ``pytest`` module.

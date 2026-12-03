@@ -1,213 +1,91 @@
-# mypy: allow-untyped-defs
-"""Support for providing temporary directories to test functions."""
-
-from __future__ import annotations
-
-import atexit
-from collections.abc import Generator
-from contextlib import ExitStack
-import dataclasses
+""" support for providing temporary directories to test functions.  """
 import os
-from pathlib import Path
 import re
-from shutil import rmtree
-import stat
 import tempfile
-from typing import Any
-from typing import final
-from typing import Literal
+from typing import Optional
 
-from .pathlib import _force_symlink
-from .pathlib import cleanup_dead_symlinks
-from .pathlib import find_suffixes
+import attr
+import py
+
+import pytest
+from .pathlib import ensure_reset_dir
 from .pathlib import LOCK_TIMEOUT
+from .pathlib import make_numbered_dir
 from .pathlib import make_numbered_dir_with_cleanup
-from .pathlib import parse_num
-from .pathlib import rm_rf
-from _pytest.compat import get_user_id
+from .pathlib import Path
 from _pytest.config import Config
-from _pytest.config import ExitCode
-from _pytest.config import hookimpl
-from _pytest.config.argparsing import Parser
-from _pytest.deprecated import check_ispytest
-from _pytest.deprecated import TOML_NUMERIC_STRING
-from _pytest.fixtures import fixture
 from _pytest.fixtures import FixtureRequest
 from _pytest.monkeypatch import MonkeyPatch
-from _pytest.nodes import Item
-from _pytest.reports import TestReport
-from _pytest.stash import StashKey
 
 
-tmppath_result_key = StashKey[dict[str, bool]]()
-RetentionType = Literal["all", "failed", "none"]
-
-
-@final
-@dataclasses.dataclass
+@attr.s
 class TempPathFactory:
-    """Factory for temporary directories under the common base temp directory,
-    as discussed at :ref:`temporary directory location and retention`.
-    """
+    """Factory for temporary directories under the common base temp directory.
 
-    _given_basetemp: Path | None
-    # pluggy TagTracerSub, not currently exposed, so Any.
-    _trace: Any
-    _basetemp: Path | None
-    _retention_count: int
-    _retention_policy: RetentionType
+    The base directory can be configured using the ``--basetemp`` option."""
 
-    def __init__(
-        self,
-        given_basetemp: Path | None,
-        retention_count: int,
-        retention_policy: RetentionType,
-        trace,
-        basetemp: Path | None = None,
-        *,
-        _ispytest: bool = False,
-    ) -> None:
-        check_ispytest(_ispytest)
-        if given_basetemp is None:
-            self._given_basetemp = None
-        else:
-            # Use os.path.abspath() to get absolute path instead of resolve() as it
-            # does not work the same in all platforms (see #4427).
-            # Path.absolute() exists, but it is not public (see https://bugs.python.org/issue25012).
-            self._given_basetemp = Path(os.path.abspath(str(given_basetemp)))
-        self._trace = trace
-        self._retention_count = retention_count
-        self._retention_policy = retention_policy
-        self._basetemp = basetemp
-        # Register cleanups for session finish. Also called atexit as a last
-        # resort if sessionfinish for some reason doesn't happen.
-        self._exit_stack = ExitStack()
-        # Lower-cased prefix -> next number to try, so numbered directories
-        # do not require listing basetemp on every call.
-        self._next_number: dict[str, int] = {}
+    _given_basetemp = attr.ib(
+        type=Path,
+        # using os.path.abspath() to get absolute path instead of resolve() as it
+        # does not work the same in all platforms (see #4427)
+        # Path.absolute() exists, but it is not public (see https://bugs.python.org/issue25012)
+        # Ignore type because of https://github.com/python/mypy/issues/6172.
+        converter=attr.converters.optional(
+            lambda p: Path(os.path.abspath(str(p)))  # type: ignore
+        ),
+    )
+    _trace = attr.ib()
+    _basetemp = attr.ib(type=Optional[Path], default=None)
 
     @classmethod
-    def from_config(
-        cls,
-        config: Config,
-        *,
-        _ispytest: bool = False,
-    ) -> TempPathFactory:
-        """Create a factory according to pytest configuration.
-
-        :meta private:
+    def from_config(cls, config) -> "TempPathFactory":
         """
-        check_ispytest(_ispytest)
-        count = config.getini("tmp_path_retention_count")
-        if isinstance(count, str):
-            # A str only gets here from TOML: in ini mode the int member of
-            # the option type already converted it.
-            value = count
-            count = int(value)
-            config.issue_config_time_warning(
-                TOML_NUMERIC_STRING.format(
-                    name="tmp_path_retention_count", value=value
-                ),
-                stacklevel=2,
-            )
-        if count < 0:
-            raise ValueError(
-                f"tmp_path_retention_count must be >= 0. Current input: {count}."
-            )
-
-        policy: RetentionType = config.getini("tmp_path_retention_policy")
-
+        :param config: a pytest configuration
+        """
         return cls(
-            given_basetemp=config.option.basetemp,
-            trace=config.trace.get("tmpdir"),
-            retention_count=count,
-            retention_policy=policy,
-            _ispytest=True,
+            given_basetemp=config.option.basetemp, trace=config.trace.get("tmpdir")
         )
 
     def _ensure_relative_to_basetemp(self, basename: str) -> str:
         basename = os.path.normpath(basename)
         if (self.getbasetemp() / basename).resolve().parent != self.getbasetemp():
-            raise ValueError(f"{basename} is not a normalized and relative path")
+            raise ValueError(
+                "{} is not a normalized and relative path".format(basename)
+            )
         return basename
 
     def mktemp(self, basename: str, numbered: bool = True) -> Path:
-        """Create a new temporary directory managed by the factory.
+        """Creates a new temporary directory managed by the factory.
 
         :param basename:
             Directory base name, must be a relative path.
 
         :param numbered:
             If ``True``, ensure the directory is unique by adding a numbered
-            suffix: ``basename="foo-"`` and ``numbered=True``
+            suffix greater than any existing one: ``basename="foo-"`` and ``numbered=True``
             means that this function will create directories named ``"foo-0"``,
-            ``"foo-1"``, ``"foo-2"`` and so on. Names that already exist in the
-            base temporary directory are skipped.
+            ``"foo-1"``, ``"foo-2"`` and so on.
 
-        :returns:
+        :return:
             The path to the new directory.
         """
         basename = self._ensure_relative_to_basetemp(basename)
         if not numbered:
             p = self.getbasetemp().joinpath(basename)
-            p.mkdir(mode=0o700)
+            p.mkdir()
         else:
-            p = self._make_counted_dir(basename)
+            p = make_numbered_dir(root=self.getbasetemp(), prefix=basename)
             self._trace("mktemp", p)
         return p
 
-    def _make_counted_dir(self, prefix: str) -> Path:
-        """Create ``<prefix><n>`` in basetemp, using a per-prefix counter.
-
-        Counting starts at 0 without listing basetemp, as basetemp is created
-        by this factory. mkdir decides uniqueness:
-        names it fails on are skipped, a run of 10 failures makes basetemp be
-        listed once to jump past it, and 20 failures raise OSError.
-        """
-        root = self.getbasetemp()
-        key = prefix.lower()
-        number = self._next_number.get(key, 0)
-        collisions = 0
-        while True:
-            path = root.joinpath(f"{prefix}{number}")
-            try:
-                path.mkdir(mode=0o700)
-            except OSError as e:
-                # Usually FileExistsError; on Windows also PermissionError for
-                # a name that is still being deleted.
-                collisions += 1
-                if collisions == 10:
-                    listed = max(
-                        map(parse_num, find_suffixes(root, prefix)), default=-1
-                    )
-                    number = max(number, listed) + 1
-                elif collisions == 20:
-                    raise OSError(
-                        f"could not create numbered dir with prefix {prefix} in {root}"
-                        f" after {collisions} tries"
-                    ) from e
-                else:
-                    number += 1
-            else:
-                break
-        self._next_number[key] = number + 1
-        _force_symlink(root, prefix + "current", path)
-        return path
-
     def getbasetemp(self) -> Path:
-        """Return the base temporary directory, creating it if needed.
-
-        :returns:
-            The base temporary directory.
-        """
+        """ return base temporary directory. """
         if self._basetemp is not None:
             return self._basetemp
 
         if self._given_basetemp is not None:
             basetemp = self._given_basetemp
-            if basetemp.exists():
-                rm_rf(basetemp)
-            basetemp.mkdir(mode=0o700)
+            ensure_reset_dir(basetemp)
             basetemp = basetemp.resolve()
         else:
             from_env = os.environ.get("PYTEST_DEBUG_TEMPROOT")
@@ -215,117 +93,76 @@ class TempPathFactory:
             user = get_user() or "unknown"
             # use a sub-directory in the temproot to speed-up
             # make_numbered_dir() call
-            rootdir = temproot.joinpath(f"pytest-of-{user}")
-            try:
-                rootdir.mkdir(mode=0o700, exist_ok=True)
-            except OSError:
-                # getuser() likely returned illegal characters for the platform, use unknown back off mechanism
-                rootdir = temproot.joinpath("pytest-of-unknown")
-                rootdir.mkdir(mode=0o700, exist_ok=True)
-            # Because we use exist_ok=True with a predictable name, make sure
-            # we are the owners, to prevent any funny business (on unix, where
-            # temproot is usually shared).
-            # Also, to keep things private, fixup any world-readable temp
-            # rootdir's permissions. Historically 0o755 was used, so we can't
-            # just error out on this, at least for a while.
-            # Don't follow symlinks, otherwise we're open to symlink-swapping
-            # TOCTOU vulnerability.
-            # This check makes us vulnerable to a DoS - a user can `mkdir
-            # /tmp/pytest-of-otheruser` and then `otheruser` will fail this
-            # check. For now we don't consider it a real problem. otheruser can
-            # change their TMPDIR or --basetemp, and maybe give the prankster a
-            # good scolding.
-            uid = get_user_id()
-            if uid is not None:
-                stat_follow_symlinks = (
-                    False if os.stat in os.supports_follow_symlinks else True
-                )
-                rootdir_stat = rootdir.stat(follow_symlinks=stat_follow_symlinks)
-                if stat.S_ISLNK(rootdir_stat.st_mode):
-                    raise OSError(
-                        f"The temporary directory {rootdir} is a symbolic link. "
-                        "Fix this and try again."
-                    )
-                if rootdir_stat.st_uid != uid:
-                    raise OSError(
-                        f"The temporary directory {rootdir} is not owned by the current user. "
-                        "Fix this and try again."
-                    )
-                if (rootdir_stat.st_mode & 0o077) != 0:
-                    chmod_follow_symlinks = (
-                        False if os.chmod in os.supports_follow_symlinks else True
-                    )
-                    rootdir.chmod(
-                        rootdir_stat.st_mode & ~0o077,
-                        follow_symlinks=chmod_follow_symlinks,
-                    )
-            keep = self._retention_count
-            if self._retention_policy == "none":
-                keep = 0
+            rootdir = temproot.joinpath("pytest-of-{}".format(user))
+            rootdir.mkdir(exist_ok=True)
             basetemp = make_numbered_dir_with_cleanup(
-                prefix="pytest-",
-                root=rootdir,
-                keep=keep,
-                lock_timeout=LOCK_TIMEOUT,
-                mode=0o700,
-                register=self._exit_stack.callback,
+                prefix="pytest-", root=rootdir, keep=3, lock_timeout=LOCK_TIMEOUT
             )
-            # Ensure that the cleanup is called on exit (#1120 possibly?).
-            # But if the exit stack is closed manually (as it normally should),
-            # unregister the atexit to avoid pile up.
-            atexit.register(self._exit_stack.close)
-            self._exit_stack.callback(atexit.unregister, self._exit_stack.close)
         assert basetemp is not None, basetemp
-        self._basetemp = basetemp
-        self._trace("new basetemp", basetemp)
-        return basetemp
+        self._basetemp = t = basetemp
+        self._trace("new basetemp", t)
+        return t
 
 
-def get_user() -> str | None:
+@attr.s
+class TempdirFactory:
+    """
+    backward comptibility wrapper that implements
+    :class:``py.path.local`` for :class:``TempPathFactory``
+    """
+
+    _tmppath_factory = attr.ib(type=TempPathFactory)
+
+    def mktemp(self, basename: str, numbered: bool = True) -> py.path.local:
+        """
+        Same as :meth:`TempPathFactory.mkdir`, but returns a ``py.path.local`` object.
+        """
+        return py.path.local(self._tmppath_factory.mktemp(basename, numbered).resolve())
+
+    def getbasetemp(self) -> py.path.local:
+        """backward compat wrapper for ``_tmppath_factory.getbasetemp``"""
+        return py.path.local(self._tmppath_factory.getbasetemp().resolve())
+
+
+def get_user() -> Optional[str]:
     """Return the current user name, or None if getuser() does not work
-    in the current environment (see #1010)."""
-    try:
-        # In some exotic environments, getpass may not be importable.
-        import getpass
+    in the current environment (see #1010).
+    """
+    import getpass
 
+    try:
         return getpass.getuser()
-    except (ImportError, OSError, KeyError):
+    except (ImportError, KeyError):
         return None
 
 
 def pytest_configure(config: Config) -> None:
-    """Create a TempPathFactory and attach it to the config object.
+    """Create a TempdirFactory and attach it to the config object.
 
     This is to comply with existing plugins which expect the handler to be
     available at pytest_configure time, but ideally should be moved entirely
-    to the tmp_path_factory session fixture.
+    to the tmpdir_factory session fixture.
     """
     mp = MonkeyPatch()
-    config.add_cleanup(mp.undo)
-    _tmp_path_factory = TempPathFactory.from_config(config, _ispytest=True)
-    mp.setattr(config, "_tmp_path_factory", _tmp_path_factory, raising=False)
+    tmppath_handler = TempPathFactory.from_config(config)
+    t = TempdirFactory(tmppath_handler)
+    config._cleanup.append(mp.undo)
+    mp.setattr(config, "_tmp_path_factory", tmppath_handler, raising=False)
+    mp.setattr(config, "_tmpdirhandler", t, raising=False)
 
 
-def pytest_addoption(parser: Parser) -> None:
-    parser.addini(
-        "tmp_path_retention_count",
-        help="How many sessions should we keep the `tmp_path` directories, according to `tmp_path_retention_policy`.",
-        default=3,
-        # str: numeric strings in TOML are deprecated but still accepted.
-        type=int | str,
-    )
-
-    parser.addini(
-        "tmp_path_retention_policy",
-        help="Controls which directories created by the `tmp_path` fixture are kept around, based on test outcome.",
-        type=RetentionType,
-        default="all",
-    )
+@pytest.fixture(scope="session")
+def tmpdir_factory(request: FixtureRequest) -> TempdirFactory:
+    """Return a :class:`_pytest.tmpdir.TempdirFactory` instance for the test session.
+    """
+    # Set dynamically by pytest_configure() above.
+    return request.config._tmpdirhandler  # type: ignore
 
 
-@fixture(scope="session")
+@pytest.fixture(scope="session")
 def tmp_path_factory(request: FixtureRequest) -> TempPathFactory:
-    """Return a :class:`pytest.TempPathFactory` instance for the test session."""
+    """Return a :class:`_pytest.tmpdir.TempPathFactory` instance for the test session.
+    """
     # Set dynamically by pytest_configure() above.
     return request.config._tmp_path_factory  # type: ignore
 
@@ -338,65 +175,30 @@ def _mk_tmp(request: FixtureRequest, factory: TempPathFactory) -> Path:
     return factory.mktemp(name, numbered=True)
 
 
-@fixture
-def tmp_path(
-    request: FixtureRequest, tmp_path_factory: TempPathFactory
-) -> Generator[Path]:
-    """Return a temporary directory (as :class:`pathlib.Path` object)
-    which is unique to each test function invocation.
-    The temporary directory is created as a subdirectory
-    of the base temporary directory, with configurable retention,
-    as discussed in :ref:`temporary directory location and retention`.
+@pytest.fixture
+def tmpdir(tmp_path: Path) -> py.path.local:
+    """Return a temporary directory path object
+    which is unique to each test function invocation,
+    created as a sub directory of the base temporary
+    directory.  The returned object is a `py.path.local`_
+    path object.
+
+    .. _`py.path.local`: https://py.readthedocs.io/en/latest/path.html
     """
-    path = _mk_tmp(request, tmp_path_factory)
-    yield path
-
-    # Remove the tmpdir if the policy is "failed" and the test passed.
-    policy = tmp_path_factory._retention_policy
-    result_dict = request.node.stash[tmppath_result_key]
-
-    if policy == "failed" and result_dict.get("call", True):
-        # We do a "best effort" to remove files, but it might not be possible due to some leaked resource,
-        # permissions, etc, in which case we ignore it.
-        rmtree(path, ignore_errors=True)
-
-    del request.node.stash[tmppath_result_key]
+    return py.path.local(tmp_path)
 
 
-def pytest_sessionfinish(session, exitstatus: int | ExitCode):
-    """After each session, remove base directory if all the tests passed,
-    the policy is "failed", and the basetemp is not specified by a user.
+@pytest.fixture
+def tmp_path(request: FixtureRequest, tmp_path_factory: TempPathFactory) -> Path:
+    """Return a temporary directory path object
+    which is unique to each test function invocation,
+    created as a sub directory of the base temporary
+    directory.  The returned object is a :class:`pathlib.Path`
+    object.
+
+    .. note::
+
+        in python < 3.6 this is a pathlib2.Path
     """
-    tmp_path_factory: TempPathFactory = session.config._tmp_path_factory
-    basetemp = tmp_path_factory._basetemp
-    if basetemp is None:
-        return
 
-    policy = tmp_path_factory._retention_policy
-    if (
-        exitstatus == 0
-        and policy == "failed"
-        and tmp_path_factory._given_basetemp is None
-    ):
-        if basetemp.is_dir():
-            # We do a "best effort" to remove files, but it might not be possible due to some leaked resource,
-            # permissions, etc, in which case we ignore it.
-            rmtree(basetemp, ignore_errors=True)
-
-    # Remove dead symlinks.
-    if basetemp.is_dir():
-        cleanup_dead_symlinks(basetemp)
-
-    # Run the numbered dirs and lock file cleanups registered on the ExitStack.
-    tmp_path_factory._exit_stack.close()
-
-
-@hookimpl(wrapper=True, tryfirst=True)
-def pytest_runtest_makereport(
-    item: Item, call
-) -> Generator[None, TestReport, TestReport]:
-    rep = yield
-    assert rep.when is not None
-    empty: dict[str, bool] = {}
-    item.stash.setdefault(tmppath_result_key, empty)[rep.when] = rep.passed
-    return rep
+    return _mk_tmp(request, tmp_path_factory)

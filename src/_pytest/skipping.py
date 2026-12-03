@@ -1,18 +1,15 @@
-# mypy: allow-untyped-defs
-"""Support for skip/xfail functions and markers."""
-
-from __future__ import annotations
-
-import ast
-from collections.abc import Generator
-from collections.abc import Mapping
-import dataclasses
+""" support for skip/xfail functions and markers. """
 import os
 import platform
-import re
 import sys
 import traceback
+from typing import Generator
+from typing import Optional
+from typing import Tuple
 
+import attr
+
+from _pytest.compat import TYPE_CHECKING
 from _pytest.config import Config
 from _pytest.config import hookimpl
 from _pytest.config.argparsing import Parser
@@ -21,12 +18,12 @@ from _pytest.nodes import Item
 from _pytest.outcomes import fail
 from _pytest.outcomes import skip
 from _pytest.outcomes import xfail
-from _pytest.raises import AbstractRaises
 from _pytest.reports import BaseReport
-from _pytest.reports import TestReport
 from _pytest.runner import CallInfo
-from _pytest.stash import StashKey
-from _pytest.warning_types import PytestWarning
+from _pytest.store import StoreKey
+
+if TYPE_CHECKING:
+    from typing import Type
 
 
 def pytest_addoption(parser: Parser) -> None:
@@ -36,17 +33,15 @@ def pytest_addoption(parser: Parser) -> None:
         action="store_true",
         dest="runxfail",
         default=False,
-        help="Report the results of xfail tests as if they were not marked",
+        help="report the results of xfail tests as if they were not marked",
     )
 
     parser.addini(
-        "strict_xfail",
-        "Default for the strict parameter of xfail "
-        "markers when not given explicitly (default: False) (alias: xfail_strict)",
+        "xfail_strict",
+        "default for the strict parameter of xfail "
+        "markers when not given explicitly (default: False)",
+        default=False,
         type="bool",
-        # None => fallback to `strict`.
-        default=None,
-        aliases=["xfail_strict"],
     )
 
 
@@ -56,7 +51,7 @@ def pytest_configure(config: Config) -> None:
         import pytest
 
         old = pytest.xfail
-        config.add_cleanup(lambda: setattr(pytest, "xfail", old))
+        config._cleanup.append(lambda: setattr(pytest, "xfail", old))
 
         def nop(*args, **kwargs):
             pass
@@ -75,21 +70,21 @@ def pytest_configure(config: Config) -> None:
         "skipif(condition, ..., *, reason=...): "
         "skip the given test function if any of the conditions evaluate to True. "
         "Example: skipif(sys.platform == 'win32') skips the test if we are on the win32 platform. "
-        "See https://docs.pytest.org/en/stable/reference/reference.html#pytest-mark-skipif",
+        "See https://docs.pytest.org/en/stable/reference.html#pytest-mark-skipif",
     )
     config.addinivalue_line(
         "markers",
-        "xfail(condition, ..., *, reason=..., run=True, raises=None, strict=strict_xfail): "
+        "xfail(condition, ..., *, reason=..., run=True, raises=None, strict=xfail_strict): "
         "mark the test function as an expected failure if any of the conditions "
         "evaluate to True. Optionally specify a reason for better reporting "
         "and run=False if you don't even want to execute the test function. "
         "If only specific exception(s) are expected, you can list them in "
         "raises, and if the test fails in other ways, it will be reported as "
-        "a true failure. See https://docs.pytest.org/en/stable/reference/reference.html#pytest-mark-xfail",
+        "a true failure. See https://docs.pytest.org/en/stable/reference.html#pytest-mark-xfail",
     )
 
 
-def evaluate_condition(item: Item, mark: Mark, condition: object) -> tuple[bool, str]:
+def evaluate_condition(item: Item, mark: Mark, condition: object) -> Tuple[bool, str]:
     """Evaluate a single skipif/xfail condition.
 
     If an old-style string condition is given, it is eval()'d, otherwise the
@@ -106,23 +101,15 @@ def evaluate_condition(item: Item, mark: Mark, condition: object) -> tuple[bool,
             "platform": platform,
             "config": item.config,
         }
-        for dictionary in reversed(
-            item.ihook.pytest_markeval_namespace(config=item.config)
-        ):
-            if not isinstance(dictionary, Mapping):
-                raise ValueError(
-                    f"pytest_markeval_namespace() needs to return a dict, got {dictionary!r}"
-                )
-            globals_.update(dictionary)
         if hasattr(item, "obj"):
-            globals_.update(item.obj.__globals__)
+            globals_.update(item.obj.__globals__)  # type: ignore[attr-defined]
         try:
-            filename = f"<{mark.name} condition>"
+            filename = "<{} condition>".format(mark.name)
             condition_code = compile(condition, filename, "eval")
             result = eval(condition_code, globals_)
         except SyntaxError as exc:
             msglines = [
-                f"Error evaluating {mark.name!r} condition",
+                "Error evaluating %r condition" % mark.name,
                 "    " + condition,
                 "    " + " " * (exc.offset or 0) + "^",
                 "SyntaxError: invalid syntax",
@@ -130,9 +117,9 @@ def evaluate_condition(item: Item, mark: Mark, condition: object) -> tuple[bool,
             fail("\n".join(msglines), pytrace=False)
         except Exception as exc:
             msglines = [
-                f"Error evaluating {mark.name!r} condition",
+                "Error evaluating %r condition" % mark.name,
                 "    " + condition,
-                *traceback.format_exception_only(exc),
+                *traceback.format_exception_only(type(exc), exc),
             ]
             fail("\n".join(msglines), pytrace=False)
 
@@ -142,8 +129,8 @@ def evaluate_condition(item: Item, mark: Mark, condition: object) -> tuple[bool,
             result = bool(condition)
         except Exception as exc:
             msglines = [
-                f"Error evaluating {mark.name!r} condition as a boolean",
-                *traceback.format_exception_only(exc),
+                "Error evaluating %r condition as a boolean" % mark.name,
+                *traceback.format_exception_only(type(exc), exc),
             ]
             fail("\n".join(msglines), pytrace=False)
 
@@ -154,7 +141,7 @@ def evaluate_condition(item: Item, mark: Mark, condition: object) -> tuple[bool,
         else:
             # XXX better be checked at collection time
             msg = (
-                f"Error evaluating {mark.name!r}: "
+                "Error evaluating %r: " % mark.name
                 + "you need to specify reason=STRING when using booleans as conditions."
             )
             fail(msg, pytrace=False)
@@ -162,29 +149,14 @@ def evaluate_condition(item: Item, mark: Mark, condition: object) -> tuple[bool,
     return result, reason
 
 
-@dataclasses.dataclass(frozen=True)
+@attr.s(slots=True, frozen=True)
 class Skip:
     """The result of evaluate_skip_marks()."""
 
-    reason: str = "unconditional skip"
+    reason = attr.ib(type=str)
 
 
-warned_skip_reasons_key = StashKey[set[str]]()
-
-
-def _looks_like_condition(reason: object) -> bool:
-    """Return whether a skip reason looks like a skipif condition, e.g.
-    ``"sys.platform == 'win32'"`` (#12582)."""
-    if not isinstance(reason, str):
-        return False
-    try:
-        ast.parse(reason.strip(), mode="eval")
-    except (SyntaxError, ValueError):
-        return False
-    return re.fullmatch(r"[A-Za-z_ .]+", reason) is None
-
-
-def evaluate_skip_marks(item: Item) -> Skip | None:
+def evaluate_skip_marks(item: Item) -> Optional[Skip]:
     """Evaluate skip and skipif marks on item, returning Skip if triggered."""
     for mark in item.iter_markers(name="skipif"):
         if "condition" not in mark.kwargs:
@@ -204,59 +176,32 @@ def evaluate_skip_marks(item: Item) -> Skip | None:
                 return Skip(reason)
 
     for mark in item.iter_markers(name="skip"):
-        # Marks applied to a module or class are seen by each of their items,
-        # so only warn once per reason.
-        warned_reasons = item.config.stash.setdefault(warned_skip_reasons_key, set())
-        if (
-            "reason" not in mark.kwargs
-            and mark.args
-            and isinstance(reason := mark.args[0], str)
-            and _looks_like_condition(reason)
-            and reason not in warned_reasons
-        ):
-            warned_reasons.add(reason)
-            item.warn(
-                PytestWarning(
-                    f"The reason {reason!r} of pytest.mark.skip looks like a condition. "
-                    "Did you mean pytest.mark.skipif ?\n"
-                    "If intentional, pass reason as a keyword argument to disable "
-                    "this warning."
-                )
-            )
-        try:
-            return Skip(*mark.args, **mark.kwargs)
-        except TypeError as e:
-            raise TypeError(str(e) + " - maybe you meant pytest.mark.skipif?") from None
+        if "reason" in mark.kwargs:
+            reason = mark.kwargs["reason"]
+        elif mark.args:
+            reason = mark.args[0]
+        else:
+            reason = "unconditional skip"
+        return Skip(reason)
 
     return None
 
 
-@dataclasses.dataclass(frozen=True)
+@attr.s(slots=True, frozen=True)
 class Xfail:
     """The result of evaluate_xfail_marks()."""
 
-    __slots__ = ("raises", "reason", "run", "strict")
-
-    reason: str
-    run: bool
-    strict: bool
-    raises: (
-        type[BaseException]
-        | tuple[type[BaseException], ...]
-        | AbstractRaises[BaseException]
-        | None
-    )
+    reason = attr.ib(type=str)
+    run = attr.ib(type=bool)
+    strict = attr.ib(type=bool)
+    raises = attr.ib(type=Optional[Tuple["Type[BaseException]", ...]])
 
 
-def evaluate_xfail_marks(item: Item) -> Xfail | None:
+def evaluate_xfail_marks(item: Item) -> Optional[Xfail]:
     """Evaluate xfail marks on item, returning Xfail if triggered."""
     for mark in item.iter_markers(name="xfail"):
         run = mark.kwargs.get("run", True)
-        strict = mark.kwargs.get("strict")
-        if strict is None:
-            strict = item.config.getini("strict_xfail")
-        if strict is None:
-            strict = item.config.getini("strict")
+        strict = mark.kwargs.get("strict", item.config.getini("xfail_strict"))
         raises = mark.kwargs.get("raises", None)
         if "condition" not in mark.kwargs:
             conditions = mark.args
@@ -277,68 +222,69 @@ def evaluate_xfail_marks(item: Item) -> Xfail | None:
     return None
 
 
+# Whether skipped due to skip or skipif marks.
+skipped_by_mark_key = StoreKey[bool]()
 # Saves the xfail mark evaluation. Can be refreshed during call if None.
-xfailed_key = StashKey[Xfail | None]()
+xfailed_key = StoreKey[Optional[Xfail]]()
+unexpectedsuccess_key = StoreKey[str]()
 
 
 @hookimpl(tryfirst=True)
 def pytest_runtest_setup(item: Item) -> None:
     skipped = evaluate_skip_marks(item)
+    item._store[skipped_by_mark_key] = skipped is not None
     if skipped:
-        raise skip.Exception(skipped.reason, _use_item_location=True)
+        skip(skipped.reason)
 
-    item.stash[xfailed_key] = xfailed = evaluate_xfail_marks(item)
+    item._store[xfailed_key] = xfailed = evaluate_xfail_marks(item)
     if xfailed and not item.config.option.runxfail and not xfailed.run:
-        raise xfail.Exception("[NOTRUN] " + xfailed.reason, pytrace=False)
+        xfail("[NOTRUN] " + xfailed.reason)
 
 
-@hookimpl(wrapper=True)
-def pytest_runtest_call(item: Item) -> Generator[None]:
-    xfailed = item.stash.get(xfailed_key, None)
+@hookimpl(hookwrapper=True)
+def pytest_runtest_call(item: Item) -> Generator[None, None, None]:
+    xfailed = item._store.get(xfailed_key, None)
     if xfailed is None:
-        item.stash[xfailed_key] = xfailed = evaluate_xfail_marks(item)
+        item._store[xfailed_key] = xfailed = evaluate_xfail_marks(item)
 
     if xfailed and not item.config.option.runxfail and not xfailed.run:
-        raise xfail.Exception("[NOTRUN] " + xfailed.reason, pytrace=False)
+        xfail("[NOTRUN] " + xfailed.reason)
 
-    try:
-        return (yield)
-    finally:
-        # The test run may have added an xfail mark dynamically.
-        xfailed = item.stash.get(xfailed_key, None)
-        if xfailed is None:
-            item.stash[xfailed_key] = xfailed = evaluate_xfail_marks(item)
+    yield
+
+    # The test run may have added an xfail mark dynamically.
+    xfailed = item._store.get(xfailed_key, None)
+    if xfailed is None:
+        item._store[xfailed_key] = xfailed = evaluate_xfail_marks(item)
 
 
-@hookimpl(wrapper=True)
-def pytest_runtest_makereport(
-    item: Item, call: CallInfo[None]
-) -> Generator[None, TestReport, TestReport]:
-    rep = yield
-    xfailed = item.stash.get(xfailed_key, None)
-    if item.config.option.runxfail:
+@hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item: Item, call: CallInfo[None]):
+    outcome = yield
+    rep = outcome.get_result()
+    xfailed = item._store.get(xfailed_key, None)
+    # unittest special case, see setting of unexpectedsuccess_key
+    if unexpectedsuccess_key in item._store and rep.when == "call":
+        reason = item._store[unexpectedsuccess_key]
+        if reason:
+            rep.longrepr = "Unexpected success: {}".format(reason)
+        else:
+            rep.longrepr = "Unexpected success"
+        rep.outcome = "failed"
+    elif item.config.option.runxfail:
         pass  # don't interfere
     elif call.excinfo and isinstance(call.excinfo.value, xfail.Exception):
         assert call.excinfo.value.msg is not None
-        rep.wasxfail = call.excinfo.value.msg
+        rep.wasxfail = "reason: " + call.excinfo.value.msg
         rep.outcome = "skipped"
     elif not rep.skipped and xfailed:
         if call.excinfo:
             raises = xfailed.raises
-            if raises is None or (
-                (
-                    isinstance(raises, type | tuple)
-                    and isinstance(call.excinfo.value, raises)
-                )
-                or (
-                    isinstance(raises, AbstractRaises)
-                    and raises.matches(call.excinfo.value)
-                )
-            ):
+            if raises is not None and not isinstance(call.excinfo.value, raises):
+                rep.outcome = "failed"
+            else:
                 rep.outcome = "skipped"
                 rep.wasxfail = xfailed.reason
-            else:
-                rep.outcome = "failed"
         elif call.when == "call":
             if xfailed.strict:
                 rep.outcome = "failed"
@@ -346,10 +292,22 @@ def pytest_runtest_makereport(
             else:
                 rep.outcome = "passed"
                 rep.wasxfail = xfailed.reason
-    return rep
+
+    if (
+        item._store.get(skipped_by_mark_key, True)
+        and rep.skipped
+        and type(rep.longrepr) is tuple
+    ):
+        # skipped by mark.skipif; change the location of the failure
+        # to point to the item definition, otherwise it will display
+        # the location of where the skip exception was raised within pytest
+        _, _, reason = rep.longrepr
+        filename, line = item.reportinfo()[:2]
+        assert line is not None
+        rep.longrepr = str(filename), line + 1, reason
 
 
-def pytest_report_teststatus(report: BaseReport) -> tuple[str, str, str] | None:
+def pytest_report_teststatus(report: BaseReport) -> Optional[Tuple[str, str, str]]:
     if hasattr(report, "wasxfail"):
         if report.skipped:
             return "xfailed", "x", "XFAIL"
