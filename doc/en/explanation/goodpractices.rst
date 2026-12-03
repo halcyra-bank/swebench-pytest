@@ -4,23 +4,13 @@
 Good Integration Practices
 =================================================
 
-.. _`install-package-with-pip`:
-
-Install package in a virtual environment
+Install package with pip
 -------------------------------------------------
 
-For development, we recommend that you install your application, its dependencies
-and the ``pytest`` package itself into a virtual environment.
+For development, we recommend you use :mod:`venv` for virtual environments and
+:doc:`pip:index` for installing your application and any dependencies,
+as well as the ``pytest`` package itself.
 This ensures your code and dependencies are isolated from your system Python installation.
-
-.. note::
-
-    Many systems, such as recent Debian, Ubuntu and Fedora releases, refuse a plain
-    ``pip install`` outside a virtual environment with
-    ``error: externally-managed-environment`` (see :pep:`668`).
-    Do not work around this with ``--break-system-packages``,
-    which can break tools of your operating system;
-    create a virtual environment instead.
 
 Create a ``pyproject.toml`` file in the root of your repository as described in
 :doc:`packaging:tutorials/packaging-projects`.
@@ -32,68 +22,18 @@ The first few lines should look like this:
     requires = ["hatchling"]
     build-backend = "hatchling.build"
 
-    [project]
+    [metadata]
     name = "PACKAGENAME"
-    version = "PACKAGEVERSION"
 
-    [dependency-groups]
-    dev = ["pytest"]
+where ``PACKAGENAME`` is the name of your package.
 
-where ``PACKAGENAME`` and ``PACKAGEVERSION`` are the name and version of your package respectively.
-The ``dev`` :doc:`dependency group <packaging:specifications/dependency-groups>` lists the
-tools you need for development, such as ``pytest``.
+You can then install your package in "editable" mode by running from the same directory:
 
-You can then create a virtual environment and install your package in "editable" mode,
-together with the ``dev`` group, by running from the same directory:
+.. code-block:: bash
 
-.. tab:: venv + pip
-
-    Uses :mod:`venv` and :doc:`pip <pip:index>`
-    (``pip install --group`` needs pip 25.1 or newer):
-
-    .. code-block:: bash
-
-        python3 -m venv .venv
-        source .venv/bin/activate   # on Windows: .venv\Scripts\activate
-        pip install -e . --group dev
-        pytest
-
-.. tab:: uv
-
-    `uv <https://docs.astral.sh/uv/>`__ creates ``.venv``, installs your
-    package in editable mode and installs the ``dev`` group by default:
-
-    .. code-block:: bash
-
-        uv sync
-        uv run pytest
-
-.. tab:: virtualenv
-
-    Same as with :mod:`venv`, but the environment is created by
-    :doc:`virtualenv <virtualenv:index>`:
-
-    .. code-block:: bash
-
-        virtualenv .venv
-        source .venv/bin/activate   # on Windows: .venv\Scripts\activate
-        pip install -e . --group dev
-        pytest
+    pip install -e .
 
 which lets you change your source code (both tests and application) and rerun tests at will.
-
-.. _`system-pytest`:
-
-Using pytest from the operating system
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-Some projects deliberately use the ``pytest`` provided by the operating system,
-for example to test software that is itself built and packaged by a distribution,
-or where a test suite only needs ``pytest`` to be available as a command.
-In that case install ``pytest`` with the system package manager
-(for example ``apt install python3-pytest`` or ``dnf install python3-pytest``),
-not with ``pip`` into the system Python.
-The version is then the one your distribution ships, which may be older than the latest release.
 
 .. _`test discovery`:
 .. _`Python test discovery`:
@@ -110,8 +50,8 @@ Conventions for Python test discovery
 * In those directories, search for ``test_*.py`` or ``*_test.py`` files, imported by their `test package name`_.
 * From those files, collect test items:
 
-  * ``test`` prefixed test functions or methods outside of class.
-  * ``test`` prefixed test functions or methods inside ``Test`` prefixed test classes (without an ``__init__`` method). Methods decorated with ``@staticmethod`` and ``@classmethods`` are also considered.
+  * ``test`` prefixed test functions or methods outside of class
+  * ``test`` prefixed test functions or methods inside ``Test`` prefixed test classes (without an ``__init__`` method)
 
 For examples of how to customize your test discovery :doc:`/example/pythoncollection`.
 
@@ -119,10 +59,8 @@ Within Python modules, ``pytest`` also discovers tests using the standard
 :ref:`unittest.TestCase <unittest.TestCase>` subclassing technique.
 
 
-.. _`test layout`:
-
-Choosing a test layout
-----------------------
+Choosing a test layout / import rules
+-------------------------------------
 
 ``pytest`` supports two common test layouts:
 
@@ -153,13 +91,14 @@ This has the following benefits:
 
 For new projects, we recommend to use ``importlib`` :ref:`import mode <import-modes>`
 (see which-import-mode_ for a detailed explanation).
-To this end, add the following to your configuration file:
+To this end, add the following to your ``pyproject.toml``:
 
 .. code-block:: toml
 
-    # content of pytest.toml
-    [pytest]
-    addopts = ["--import-mode=importlib"]
+    [tool.pytest.ini_options]
+    addopts = [
+        "--import-mode=importlib",
+    ]
 
 .. _src-layout:
 
@@ -184,35 +123,21 @@ which are better explained in this excellent `blog post`_ by Ionel Cristian Măr
        PYTHONPATH=src pytest
 
     or in a permanent manner by using the :confval:`pythonpath` configuration variable and adding the
-    following to your configuration file:
+    following to your ``pyproject.toml``:
 
-    .. tab:: toml
+    .. code-block:: toml
 
-        .. code-block:: toml
-
-            [pytest]
-            pythonpath = ["src"]
-
-    .. tab:: ini
-
-        .. code-block:: ini
-
-            [pytest]
-            pythonpath = src
+        [tool.pytest.ini_options]
+        pythonpath = "src"
 
 .. note::
 
-    If you do not use an editable install and do not use the ``src`` layout (``mypkg`` directly in the root
+    If you do not use an editable install and not use the ``src`` layout (``mypkg`` directly in the root
     directory) you can rely on the fact that Python by default puts the current directory in ``sys.path`` to
     import your package and run ``python -m pytest`` to execute the tests against the local copy directly.
 
     See :ref:`pytest vs python -m pytest` for more information about the difference between calling ``pytest`` and
     ``python -m pytest``.
-
-.. seealso::
-
-    :doc:`packaging:discussions/src-layout-vs-flat-layout`
-        The Python Packaging User Guide discusses the trade-offs between the ``src`` layout and ``flat`` layout.
 
 Tests as part of application code
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -234,7 +159,7 @@ want to distribute them along with your application:
             test_view.py
             ...
 
-In this scheme, it is easy to run your tests using the :option:`--pyargs` option:
+In this scheme, it is easy to run your tests using the ``--pyargs`` option:
 
 .. code-block:: bash
 
@@ -281,9 +206,9 @@ Note that this layout also works in conjunction with the ``src`` layout mentione
     from each other and thus deriving a canonical import name helps
     to avoid surprises such as a test module getting imported twice.
 
-    With :option:`--import-mode=importlib` things are less convoluted because
-    pytest doesn't need to change ``sys.path``, making things much less
-    surprising.
+    With ``--import-mode=importlib`` things are less convoluted because
+    pytest doesn't need to change ``sys.path`` or ``sys.modules``, making things
+    much less surprising.
 
 
 .. _which-import-mode:
@@ -304,7 +229,7 @@ This results in a drawback compared to the import mode ``importlib``:
 your test files must have **unique names**.
 
 If you need to have test modules with the same name,
-as a workaround you might add ``__init__.py`` files to your ``tests`` directory and subdirectories,
+as a workaround you might add ``__init__.py`` files to your ``tests`` folder and subfolders,
 changing them to packages:
 
 .. code-block:: text
@@ -345,8 +270,8 @@ tox
 
 Once you are done with your work and want to make sure that your actual
 package passes all tests you may want to look into :doc:`tox <tox:index>`, the
-virtualenv test automation tool.
-``tox`` helps you to setup virtualenv environments with pre-defined
+virtualenv test automation tool and its :doc:`pytest support <tox:example/pytest>`.
+tox helps you to setup virtualenv environments with pre-defined
 dependencies and then executing a pre-configured test command with
 options.  It will run tests against the installed package and not
 against your source code checkout, helping to detect packaging
@@ -368,92 +293,3 @@ See also `pypa/setuptools#1684 <https://github.com/pypa/setuptools/issues/1684>`
 
 setuptools intends to
 `remove the test command <https://github.com/pypa/setuptools/issues/931>`_.
-
-Checking with flake8-pytest-style
----------------------------------
-
-In order to ensure that pytest is being used correctly in your project,
-it can be helpful to use the `flake8-pytest-style <https://github.com/m-burst/flake8-pytest-style>`_ flake8 plugin.
-
-flake8-pytest-style checks for common mistakes and coding style violations in pytest code,
-such as incorrect use of fixtures, test function names, and markers.
-By using this plugin, you can catch these errors early in the development process
-and ensure that your pytest code is consistent and easy to maintain.
-
-A list of the lints detected by flake8-pytest-style can be found on its `PyPI page <https://pypi.org/project/flake8-pytest-style/>`_.
-
-.. note::
-
-    flake8-pytest-style is not an official pytest project. Some of the rules enforce certain style choices, such as using `@pytest.fixture()` over `@pytest.fixture`, but you can configure the plugin to fit your preferred style.
-
-.. _`strict mode`:
-
-Using pytest's strict mode
---------------------------
-
-.. versionadded:: 9.0
-
-Pytest contains a set of configuration options that make it more strict.
-The options are off by default for compatibility or other reasons,
-but you should enable them if you can.
-
-You can enable all of the strictness options at once by setting the :confval:`strict` configuration option:
-
-.. tab:: toml
-
-    .. code-block:: toml
-
-        [pytest]
-        strict = true
-
-.. tab:: ini
-
-    .. code-block:: ini
-
-        [pytest]
-        strict = true
-
-See the :confval:`strict` documentation for the options it enables and their effect.
-
-If pytest adds new strictness options in the future, they will also be enabled in strict mode.
-Therefore, you should only enable strict mode if you use a pinned/locked version of pytest,
-or if you want to proactively adopt new strictness options as they are added.
-If you don't want to automatically pick up new options, you can enable options individually:
-
-.. tab:: toml
-
-    .. code-block:: toml
-
-        [pytest]
-        strict_config = true
-        strict_markers = true
-        strict_parametrization_ids = true
-        strict_xfail = true
-
-.. tab:: ini
-
-    .. code-block:: ini
-
-        [pytest]
-        strict_config = true
-        strict_markers = true
-        strict_parametrization_ids = true
-        strict_xfail = true
-
-If you want to use strict mode but are having trouble with a specific option, you can turn it off individually:
-
-.. tab:: toml
-
-    .. code-block:: toml
-
-        [pytest]
-        strict = true
-        strict_parametrization_ids = false
-
-.. tab:: ini
-
-    .. code-block:: ini
-
-        [pytest]
-        strict = true
-        strict_parametrization_ids = false
