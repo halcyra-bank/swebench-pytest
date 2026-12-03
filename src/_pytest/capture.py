@@ -433,9 +433,13 @@ class EncodedFile(object):
         if isinstance(obj, six.text_type):
             obj = obj.encode(self.encoding, "replace")
         elif _PY3:
-            raise TypeError(
-                "write() argument must be str, not {}".format(type(obj).__name__)
-            )
+            if isinstance(obj, bytes):
+                # Convert bytes to str for Python 3
+                obj = obj.decode(self.encoding, "replace")
+            else:
+                raise TypeError(
+                    "write() argument must be str or bytes, not {}".format(type(obj).__name__)
+                )
         self.buffer.write(obj)
 
     def writelines(self, linelist):
@@ -446,6 +450,12 @@ class EncodedFile(object):
     def name(self):
         """Ensure that file.name is a string."""
         return repr(self.buffer)
+
+    @property
+    def mode(self):
+        """Return the file mode without 'b' to indicate text mode."""
+        mode = getattr(self.buffer, 'mode', 'w+')
+        return mode.replace('b', '')
 
     def __getattr__(self, name):
         return getattr(object.__getattribute__(self, "buffer"), name)
